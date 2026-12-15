@@ -20,7 +20,6 @@ const TTL_MS = 5 * 60_000;
 const TTL_RECHAZO_MS = 60_000;
 const REINTENTO_FALLO_MS = 30_000;
 const TIMEOUT_MS = 4_000;
-const MAX_ATRASO_MS = 10 * 60_000; // cuánto se tolera servir la lista vencida mientras se renueva
 
 let activas: { ids: Set<string>; exp: number } | null = null;
 let enVuelo: Promise<void> | null = null;
@@ -62,8 +61,8 @@ export async function cuentaHabilitada(userId: unknown): Promise<boolean> {
 
   if ((!activas || activas.exp <= now) && falloHasta <= now) {
     enVuelo ??= refrescar().finally(() => { enVuelo = null; });
-    // El que ya figuraba activo no espera a que se renueve la lista: se actualiza por detrás.
-    if (activas?.ids.has(id) && activas.exp + MAX_ATRASO_MS > now) return true;
+    // Se espera (~350 ms, una vez cada 5 min por instancia). No se puede renovar "por detrás": Vercel congela la
+    // función apenas responde y la lectura quedaba a medias (visto en producción el 15/12/2026).
     await enVuelo;
   }
   if (activas?.ids.has(id)) return true;

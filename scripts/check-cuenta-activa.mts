@@ -63,9 +63,8 @@ assert.equal(await pedir('9'), 200, 'reactivado → vuelve a entrar');
 filas['2'] = { ...OK, Status_U: 'Inactivo' };
 assert.equal(await pedir('2'), 200, 'dentro de los 5 min todavía pasa');
 ahora += 5 * 60_000 + 1;
-assert.equal(await pedir('1'), 200, 'lista vencida: el activo pasa sin esperar');
-await new Promise(r => setTimeout(r, 20)); // la lista se renueva por detrás
-assert.equal(await pedir('2'), 401, 'con la lista renovada, la baja rige');
+assert.equal(await pedir('2'), 401, 'vencida la lista, la baja rige en el primer pedido');
+assert.equal(await pedir('1'), 200, 'y el activo sigue entrando');
 filas['1'] = { ...OK, Status_U: 'Inactivo' }; olvidarCuenta('1');
 assert.equal(await pedir('1'), 401, 'baja desde el ABM: rige al instante en esa instancia');
 filas['1'] = OK; ahora += 61_000;
