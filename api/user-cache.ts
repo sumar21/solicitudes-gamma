@@ -10,32 +10,13 @@
  * minutos de retraso) es benigno.
  */
 import { graphFetch, conTecho } from './graph.js';
+import { decodeFloors } from './pisos.js';
 
 const SITE_ID = process.env.SHAREPOINT_SITE_ID ?? '';
 const LIST_ID = 'e623ad06-ff62-441f-b67d-666224af5805'; // 00.Usuarios
 const TTL_MS = 2 * 60 * 1000;
 const TTL_FALLO_MS = 10_000; // un fallo no se recuerda 2 min: dejaría al ABM rebotando a un admin
 const TECHO_MS = 5_000;
-
-// Short codes → full Area names (mismo map que api/auth.ts y api/users.ts).
-const AREA_CODES: Record<string, string> = {
-  P4: 'Internacion 4° Piso HPR',
-  P5: 'Internacion 5° Piso HPR',
-  P6: 'Internacion 6° Piso HPR',
-  P7: 'Internacion 7° Piso HPR',
-  P8: 'Internacion 8° Piso HPR',
-  HIT: 'Internación Transitoria HPR',
-  HSS: 'Servicio de Neurofisiologia (Sueño) HPR',
-  HUC: 'Unidad Coronaria HPR',
-  HUQ: 'Unidad Recuperaciòn Postquirùrgica',
-  HUT: 'Unidad de Terapia Intensiva HPR',
-};
-
-/** Convierte el valor guardado en SP (codes o nombres viejos) → nombres de área. */
-function decodeFloors(raw: string): string[] {
-  if (!raw) return [];
-  return raw.split(';').map(s => s.trim()).filter(Boolean).map(s => AREA_CODES[s] ?? s);
-}
 
 export interface UserAreas {
   id: string;

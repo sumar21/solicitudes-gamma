@@ -13,6 +13,7 @@
  * Sin push en esta fase (paridad con api/cirugia.ts). Cada escritura estampa version.
  */
 import { requireAuth } from './jwt.js';
+import { alcanceDe, OTRO_SECTOR, enAlcance, areaDeCama, pacienteEnAlcance } from './alcance.js';
 import { fijarActor } from './authz.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 import { authzCirugia } from './cirugia-authz.js';
@@ -56,6 +57,7 @@ async function handler(req: any, res: any) {
   // ── GET — marcas de un paciente (journey / histórico) ─────────────────────
   if (req.method === 'GET' && String(req.query?.paciente ?? '') !== '') {
     try {
+      if (!(await pacienteEnAlcance(await alcanceDe(req), req.query.paciente))) return res.status(200).json({ marcas: [] });
       const { data, error } = await supa.from('cirugia_marcas').select('*')
         .eq('entorno', ENTORNO).eq('paciente_codigo', String(req.query.paciente))
         .order('fecha_marca', { ascending: true }).limit(500);
@@ -73,7 +75,8 @@ async function handler(req: any, res: any) {
       const { data, error } = await supa.from('cirugia_marcas').select('*')
         .eq('entorno', ENTORNO).eq('estado', 'ACTIVA').limit(500);
       if (error) { console.error('[cirugia-marcas] GET failed:', error.message); return res.status(200).json({ marcas: [] }); }
-      return res.status(200).json({ marcas: (data ?? []).map(rowToMarca) });
+      const alc = await alcanceDe(req);
+      return res.status(200).json({ marcas: (data ?? []).map((r: any) => enAlcance(alc, r.area, areaDeCama(r.cama_label)) ? rowToMarca(r) : { ...rowToMarca(r), patientName: OTRO_SECTOR }) });
     } catch (err: any) {
       console.error('[cirugia-marcas] GET error:', err);
       return res.status(200).json({ marcas: [] });

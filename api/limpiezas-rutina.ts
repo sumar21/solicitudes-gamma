@@ -14,6 +14,7 @@
  * Sin push (no lo pide el flujo). Cada escritura estampa version.
  */
 import { requireAuth } from './jwt.js';
+import { alcanceDe, exigirModulo, enAlcance, pacienteEnAlcance, OTRO_SECTOR } from './alcance.js';
 import { fijarActor, exigirPermiso } from './authz.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 // Chequeo genérico "el rol tiene el permiso" (fail-open si el rol no se resuelve); nació para el pre-ticket.
@@ -68,6 +69,9 @@ async function handler(req: any, res: any) {
   // ── GET — reporte del día (todas las del día por fecha_inicio, día AR) ─────
   if (req.method === 'GET' && String(req.query?.report ?? '') === '1') {
     try {
+      const alc = await alcanceDe(req);
+      const sinModulo = exigirModulo(alc, 'Gestion Limpieza', 'Operativa');
+      if (sinModulo) return res.status(sinModulo.status).json({ error: sinModulo.error });
       const date = isDate(req.query?.date) ? String(req.query.date) : hoyAR();
       const { data, error } = await supa.from('limpiezas_rutina').select('*')
         .eq('entorno', ENTORNO)
@@ -75,7 +79,7 @@ async function handler(req: any, res: any) {
         .lte('fecha_inicio', `${date}T23:59:59-03:00`)
         .order('fecha_inicio', { ascending: false }).limit(2000);
       if (error) { console.error('[limpiezas-rutina] report failed:', error.message); return res.status(200).json({ rutinas: [] }); }
-      return res.status(200).json({ rutinas: (data ?? []).map(rowToRutina), date });
+      return res.status(200).json({ rutinas: (data ?? []).filter((r: any) => enAlcance(alc, r.area)).map(rowToRutina), date });
     } catch (err: any) {
       console.error('[limpiezas-rutina] report error:', err);
       return res.status(200).json({ rutinas: [] });
@@ -85,6 +89,7 @@ async function handler(req: any, res: any) {
   // ── GET — rondas de un paciente (journey) ─────────────────────────────────
   if (req.method === 'GET' && String(req.query?.paciente ?? '') !== '') {
     try {
+      if (!(await pacienteEnAlcance(await alcanceDe(req), req.query.paciente))) return res.status(200).json({ rutinas: [] });
       const { data, error } = await supa.from('limpiezas_rutina').select('*')
         .eq('entorno', ENTORNO).eq('paciente_codigo', String(req.query.paciente))
         .order('fecha_inicio', { ascending: true }).limit(500);
@@ -102,7 +107,8 @@ async function handler(req: any, res: any) {
       const { data, error } = await supa.from('limpiezas_rutina').select('*')
         .eq('entorno', ENTORNO).eq('estado', 'INICIADA').limit(500);
       if (error) { console.error('[limpiezas-rutina] GET failed:', error.message); return res.status(200).json({ rutinas: [] }); }
-      return res.status(200).json({ rutinas: (data ?? []).map(rowToRutina) });
+      const alc = await alcanceDe(req);
+      return res.status(200).json({ rutinas: (data ?? []).map((r: any) => enAlcance(alc, r.area) ? rowToRutina(r) : { ...rowToRutina(r), patientName: OTRO_SECTOR }) });
     } catch (err: any) {
       console.error('[limpiezas-rutina] GET error:', err);
       return res.status(200).json({ rutinas: [] });

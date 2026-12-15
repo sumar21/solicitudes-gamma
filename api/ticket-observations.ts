@@ -10,6 +10,7 @@
  * POST { ticketId, status, texto, usuario, usuarioId } → crea una observación
  */
 import { requireAuth } from './jwt.js';
+import { alcanceDe, trasladoPorIdEnAlcance } from './alcance.js';
 import { fijarActor } from './authz.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 
@@ -46,6 +47,7 @@ async function handler(req: any, res: any) {
       }
       const ticketId = req.query?.ticketId;
       if (!ticketId) return res.status(400).json({ error: 'ticketId query param required' });
+      if (!(await trasladoPorIdEnAlcance(await alcanceDe(req), ticketId))) return res.status(200).json({ observations: [] });
 
       const { data, error } = await supa.from('traslado_obs')
         .select('id, traslado_id, status_ticket, texto, usuario, usuario_id, operador, created_at')
