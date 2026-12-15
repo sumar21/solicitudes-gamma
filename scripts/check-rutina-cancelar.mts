@@ -12,8 +12,8 @@ const tmp = mkdtempSync(join(tmpdir(), 'rutina-cancelar-'));
 const g = globalThis as any;
 writeFileSync(join(tmp, 'jwt-stub.mjs'), 'export const requireAuth = (h) => h;');
 writeFileSync(join(tmp, 'push-stub.mjs'), 'export async function sendPushToSubscribers(p) { globalThis.__push.push(p); }');
-writeFileSync(join(tmp, 'role-cache-stub.mjs'), 'export async function getRoleByName() { return { permissions: globalThis.__perms ?? [], filterByFloors: false }; }');
-writeFileSync(join(tmp, 'user-cache-stub.mjs'), "export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: [] }; }");
+writeFileSync(join(tmp, 'role-cache-stub.mjs'), 'export async function getRoleByName() { return { permissions: globalThis.__perms ?? [], filterByFloors: false }; }\nexport async function getRolesCached() { return [{ name: "Rol" }]; } export function invalidateRoleCache() {}');
+writeFileSync(join(tmp, 'user-cache-stub.mjs'), "export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: [] }; } export function invalidateUserCache() {}");
 // Tabla en memoria: select/eq/limit sobre __rows; update/insert la modifican.
 writeFileSync(join(tmp, 'supabase-admin-stub.mjs'), `
 export function getSupabaseAdmin() {

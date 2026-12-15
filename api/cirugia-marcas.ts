@@ -13,6 +13,7 @@
  * Sin push en esta fase (paridad con api/cirugia.ts). Cada escritura estampa version.
  */
 import { requireAuth } from './jwt.js';
+import { fijarActor } from './authz.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 import { authzCirugia } from './cirugia-authz.js';
 
@@ -43,6 +44,7 @@ async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(200).end();
+  fijarActor(req); // autoría = usuario del token, no la que mande el body (api/authz.ts)
 
   let supa;
   try { supa = getSupabaseAdmin(); }

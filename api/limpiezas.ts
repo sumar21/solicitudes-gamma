@@ -20,6 +20,7 @@
  * El push "Habitación Limpia" (ROOM_CLEANED) sigue saliendo por push-utils (que ya lee subs de Supabase).
  */
 import { requireAuth } from './jwt.js';
+import { fijarActor, resolverRol, decidirPermiso, exigirPermiso } from './authz.js';
 import { sendPushToSubscribers } from './push-utils.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 // Chequeo genérico "el rol tiene el permiso" (fail-open si el rol no se resuelve); nació para el pre-ticket.
@@ -36,6 +37,7 @@ async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
+  fijarActor(req); // autoría = usuario del token, no la que mande el body (api/authz.ts)
 
   let supa;
   try { supa = getSupabaseAdmin(); }
@@ -127,6 +129,18 @@ async function handler(req: any, res: any) {
       } catch (err: any) {
         console.error('[limpiezas] revertir error:', err);
         return res.status(500).json({ error: err.message });
+      }
+    }
+    // "Marcar limpia" (y la constancia que deja "Habitación lista" de un traslado): mismo permiso que el
+    // botón del mapa (`confirmar_limpieza`) y, para roles que filtran por pisos, mismo recorte de sector que
+    // aplica la pantalla (15/12/2026; antes cualquier cuenta podía mostrar como limpia una cama de cualquier piso).
+    {
+      const rol = await resolverRol(req);
+      const denegado = decidirPermiso(rol, 'confirmar_limpieza', { userId: String(req.user?.id ?? '') });
+      if (denegado) return res.status(denegado.status).json({ error: denegado.error });
+      const sector = String(area ?? '').trim();
+      if (closed !== true && rol.estado === 'ok' && rol.role.filterByFloors && rol.areas.length && sector && !rol.areas.includes(sector)) {
+        return res.status(403).json({ error: 'No autorizado: la cama no pertenece a tus pisos asignados.' });
       }
     }
     const nowIso = new Date().toISOString();
@@ -225,7 +239,17 @@ async function handler(req: any, res: any) {
       if (denied) return res.status(denied.status).json({ error: denied.error });
       const quien = [userName, operador ? `(${operador})` : ''].filter(Boolean).join(' ');
       motivo = `CANCELADA: ${obs.slice(0, 300)}${quien ? ` — ${quien}` : ''}`;
+    } else if (motivo === 'ANULADA') {
+      // "Deshacer" del mapa: lo ve quien puede marcar limpia o volver a preparación.
+      const denied = await exigirPermiso(req, ['confirmar_limpieza', 'limpieza_revertir']);
+      if (denied) return res.status(denied.status).json({ error: denied.error });
+    } else if (motivo === 'CONSOLIDADO') {
+      // "Consolidado PROGAL" de Gestión de Limpieza.
+      const denied = await exigirPermiso(req, 'consolidar_limpieza');
+      if (denied) return res.status(denied.status).json({ error: denied.error });
     }
+    // TICKET / GAMMA son cierres AUTOMÁTICOS que dispara el dispositivo de cualquier rol al ver que un
+    // traslado tomó la cama (useHospitalState, "Auto-cierre de limpiezas") → no llevan permiso.
 
     try {
       let itemId = spItemId ? String(spItemId) : '';

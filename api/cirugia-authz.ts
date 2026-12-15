@@ -4,15 +4,14 @@
  * El gating de cirugía era 100% client-side (CirugiasView / la cama en el Mapa esconden los botones
  * con can(user, 'cirugia_*')), pero un POST/PATCH directo con un token válido lo salteaba. Este seam
  * enforça lo mismo en el server, con el MISMO criterio que el resto de la app:
- *   - Permiso: solo bloquea con VEREDICTO REAL. Si no se puede resolver el rol (hipo de DB → getRoleByName
- *     null), NO bloquea (fail-open), igual que dietas.ts ("castiga el dato confirmado, nunca su ausencia").
+ *   - Permiso: rol resuelto sin el permiso, o usuario SIN rol activo → 403. Si NO SE PUDO consultar el rol
+ *     (hipo de SharePoint / Supabase), no bloquea (criterio de api/authz.ts, 15/12/2026).
  *   - Área: si el rol filtra por pisos (filterByFloors) y no es full-access, la operatoria debe pertenecer
  *     a un sector asignado — mismo patrón que tickets.ts (getUserAreasById + areas.length >= 9).
  *
  * Devuelve `null` si está autorizado, o `{ status, error }` para cortar con ese código.
  */
-import { getRoleByName } from './role-cache.js';
-import { getUserAreasById } from './user-cache.js';
+import { resolverRol, decidirPermiso } from './authz.js';
 
 // `area`: el sector (o los sectores) desde los que se puede hacer la acción; alcanza con tener UNO.
 // Las transiciones de cirugía pasan [sector de origen, sector actual del paciente]: la operatoria sigue al
@@ -22,16 +21,13 @@ export async function authzCirugia(
   permiso: string,
   area?: string | null | (string | null | undefined)[],
 ): Promise<{ status: number; error: string } | null> {
-  const userId = String(req?.user?.id ?? '');
-  const userAreas = await getUserAreasById(userId);
-  const roleCfg = userAreas?.perfil ? await getRoleByName(userAreas.perfil) : null;
+  // Rol y sectores del usuario del token (api/authz.ts). Un usuario sin rol ACTIVO se niega; si no se pudo
+  // consultar (caída de SharePoint / Supabase) no se bloquea — la operatoria de cirugía no frena por un hipo.
+  const rol = await resolverRol(req);
+  const denegado = decidirPermiso(rol, permiso, { userId: String(req?.user?.id ?? '') });
+  if (denegado) return denegado;
 
-  // Permiso: solo bloquea si el rol se resolvió y NO tiene el permiso (fail-open ante rol irresoluble).
-  if (roleCfg && !roleCfg.permissions.includes(permiso)) {
-    return { status: 403, error: `No tenés permiso para esta acción (${permiso}).` };
-  }
-
-  if (!sectorAutorizado(!!roleCfg?.filterByFloors, userAreas?.assignedAreas ?? [], area)) {
+  if (rol.estado === 'ok' && !sectorAutorizado(rol.role.filterByFloors, rol.areas, area)) {
     return { status: 403, error: 'No autorizado: la cirugía no pertenece a tus pisos asignados.' };
   }
   return null;

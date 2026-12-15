@@ -15,6 +15,7 @@
  * de role-cache.ts para que login/enforcement/push vean el cambio sin esperar el TTL de 5 min.
  */
 import { requireAuth } from './jwt.js';
+import { exigirPermiso } from './authz.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 import { invalidateRoleCache } from './role-cache.js';
 import { graphFetch, graphFetchRetry } from './graph.js';
@@ -98,6 +99,13 @@ async function handler(req: any, res: any) {
     console.error('[roles]', e?.message ?? e);
     return res.status(503).json({ error: 'Supabase no configurado' });
   }
+
+  // Permiso verificado en el servidor (15/12/2026; antes alcanzaba con estar logueado, y cualquier cuenta
+  // podía darle todos los permisos a su propio rol). Leer el catálogo: `abm_roles` o `abm_usuarios` (el ABM
+  // de usuarios lo necesita para el selector de rol). Crear / editar / eliminar: solo `abm_roles`.
+  const denegado = await exigirPermiso(
+    req, req.method === 'GET' ? ['abm_roles', 'abm_usuarios'] : 'abm_roles', { estricto: true });
+  if (denegado) return res.status(denegado.status).json({ error: denegado.error });
 
   // ── GET ─────────────────────────────────────────────────────────────────
   if (req.method === 'GET') {

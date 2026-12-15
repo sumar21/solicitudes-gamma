@@ -2,26 +2,21 @@
  * Autorización server-side de la creación de un PRE-TICKET (api/tickets.ts POST con status
  * 'Presolicitud'). El gating es client-side (el botón "Pre-ticket" solo aparece con
  * can(user, 'crear_pre_ticket')), pero un POST directo con un token válido lo saltearía. Este seam
- * enforça lo mismo en el server, con el MISMO criterio fail-open del resto de la app (cirugia-authz):
- *   - Solo bloquea con VEREDICTO REAL. Si no se puede resolver el rol (getRoleByName null),
- *     NO bloquea (castiga el dato confirmado, nunca su ausencia).
+ * enforça lo mismo en el server (criterio de api/authz.ts):
+ *   - Rol resuelto sin el permiso, o usuario SIN rol activo → 403.
+ *   - No se pudo consultar (caída de SharePoint / Supabase) → no bloquea.
  * No hay chequeo de área: la Coordinadora pide camas de cualquier sector (no filtra por pisos).
  *
  * Devuelve `null` si está autorizado, o `{ status, error }` para cortar con ese código.
  */
-import { getRoleByName } from './role-cache.js';
-import { getUserAreasById } from './user-cache.js';
+import { exigirPermiso } from './authz.js';
 
 export async function authzPreTicket(
   req: any,
   permiso: string,
 ): Promise<{ status: number; error: string } | null> {
-  const userId = String(req?.user?.id ?? '');
-  const userAreas = await getUserAreasById(userId);
-  const roleCfg = userAreas?.perfil ? await getRoleByName(userAreas.perfil) : null;
-
-  if (roleCfg && !roleCfg.permissions.includes(permiso)) {
-    return { status: 403, error: `No tenés permiso para esta acción (${permiso}).` };
-  }
-  return null;
+  // Desde el 15/12/2026 delega en api/authz.ts: sigue sin bloquear si NO SE PUDO consultar el rol
+  // (SharePoint / Supabase caídos), pero un usuario cuyo rol ya no existe o está inactivo se niega
+  // — antes pasaba, y desactivar un rol le daba a sus usuarios todas las acciones protegidas.
+  return exigirPermiso(req, permiso);
 }

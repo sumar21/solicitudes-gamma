@@ -5,11 +5,20 @@
  * POST   /api/users          → create user (defaults: Aplicacion_U='Traslados', Status_U='Activo')
  * PATCH  /api/users          → update user fields  { spItemId, ...fields }
  * DELETE /api/users          → soft-delete user     { spItemId } → Status_U = 'Inactivo'
+ *
+ * AUTORIZACIÓN (15/12/2026): todos los métodos exigen el permiso `abm_usuarios`, resuelto en el
+ * servidor (api/authz.ts, modo estricto). Antes alcanzaba con estar logueado: cualquier cuenta podía
+ * listar usuarios, cambiarle la contraseña a un admin o asignarse otro rol con un request directo.
+ * PATCH/DELETE solo tocan filas de ESTA aplicación (Aplicacion_U = 'Traslados') y con id numérico.
  */
 
 import { graphFetch }  from './graph.js';
 import { requireAuth } from './jwt.js';
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from './supabase-admin.js';
+import { exigirPermiso } from './authz.js';
+import { paraGuardar } from './password.js';
+import { invalidateUserCache } from './user-cache.js';
+import { olvidarCuenta } from './cuenta-activa.js';
 
 const SITE_ID = process.env.SHAREPOINT_SITE_ID ?? '';
 const LIST_ID = 'e623ad06-ff62-441f-b67d-666224af5805'; // 00.Usuarios
@@ -89,13 +98,26 @@ function userToFields(u: UserInput): Record<string, unknown> {
   if (u.role      !== undefined) fields.Perfil_U        = u.role;
   if (u.sede      !== undefined) fields.Sede_U          = u.sede;
   if (u.username  !== undefined) fields.UsuarioApp_Usr  = u.username;
-  if (u.password  !== undefined) fields.Password_Usr    = u.password;
+  if (u.password  !== undefined) fields.Password_Usr    = paraGuardar(String(u.password)); // hash si PASSWORD_HASH=1
   if (u.status         !== undefined) fields.Status_U        = u.status;
   if (u.assignedFloors !== undefined) fields.PisosAzafata_u  = encodeFloors(u.assignedFloors);
 
   fields.Title = '[sumar]';
 
   return fields;
+}
+
+/** Id de item de SharePoint: solo dígitos. Va interpolado en la URL de Graph (`/items/<id>/fields`),
+ *  así que cualquier otra cosa (`1/../..`, `?`, `#`) podría redirigir el PATCH a otra lista. */
+const esIdValido = (id: unknown): boolean => /^\d{1,12}$/.test(String(id ?? ''));
+
+/** ¿La fila es un usuario de MediFlow? 00.Usuarios es compartida con otras aplicaciones: sin esto, el
+ *  ABM podría cambiarle contraseña / rol a una cuenta de otra app. */
+async function esUsuarioDeTraslados(spItemId: string): Promise<boolean> {
+  const r = await graphFetch(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${spItemId}?$expand=fields`);
+  if (!r.ok) return false;
+  const item = (await r.json()) as { fields?: Record<string, unknown> };
+  return String(item.fields?.Aplicacion_U ?? '').trim() === 'Traslados';
 }
 
 // ── Handler ─────────────────────────────────────────────────────────────────
@@ -109,6 +131,11 @@ async function handler(req: any, res: any) {
   if (!SITE_ID) {
     return res.status(503).json({ error: 'SHAREPOINT_SITE_ID not configured' });
   }
+
+  // Permiso del ABM, verificado en el servidor para TODOS los métodos (incluido el GET: el listado
+  // trae usuario, mail, rol y sectores de todas las cuentas).
+  const denegado = await exigirPermiso(req, 'abm_usuarios', { estricto: true });
+  if (denegado) return res.status(denegado.status).json({ error: denegado.error });
 
   try {
     // ── GET ──────────────────────────────────────────────────────────────
@@ -160,12 +187,15 @@ async function handler(req: any, res: any) {
     if (req.method === 'PATCH') {
       const { spItemId, ...updates } = req.body as UserInput & { spItemId: string };
       if (!spItemId) return res.status(400).json({ error: 'spItemId required' });
+      if (!esIdValido(spItemId)) return res.status(400).json({ error: 'spItemId inválido' });
+      if (!(await esUsuarioDeTraslados(String(spItemId)))) return res.status(404).json({ error: 'Usuario no encontrado' });
 
       const fields = userToFields(updates);
       // Remove fields that are calculated or read-only
       delete fields.ConcatName_Usr;
       delete fields.Title;
-      console.log('[api/users] PATCH spItemId:', spItemId, 'fields:', JSON.stringify(fields));
+      // Se loguea QUÉ campos cambian, nunca los valores: acá viaja Password_Usr en texto plano.
+      console.log('[api/users] PATCH spItemId:', spItemId, 'por user:', req.user?.id, 'campos:', Object.keys(fields).join(','));
 
       const spRes = await graphFetch(
         `/sites/${SITE_ID}/lists/${LIST_ID}/items/${spItemId}/fields`,
@@ -176,6 +206,7 @@ async function handler(req: any, res: any) {
       );
 
       if (!spRes.ok) throw new Error(`SP PATCH failed (${spRes.status}): ${await spRes.text()}`);
+      invalidateUserCache(String(spItemId)); olvidarCuenta(spItemId); // rol/sectores nuevos valen ya para los chequeos de permisos
 
       // ── Propagar sector/rol a las suscripciones push del usuario ─────────────
       // assigned_areas y user_role en public.push_subscriptions son un SNAPSHOT tomado al
@@ -206,6 +237,8 @@ async function handler(req: any, res: any) {
     if (req.method === 'DELETE') {
       const { spItemId } = req.body as { spItemId: string };
       if (!spItemId) return res.status(400).json({ error: 'spItemId required' });
+      if (!esIdValido(spItemId)) return res.status(400).json({ error: 'spItemId inválido' });
+      if (!(await esUsuarioDeTraslados(String(spItemId)))) return res.status(404).json({ error: 'Usuario no encontrado' });
 
       const spRes = await graphFetch(
         `/sites/${SITE_ID}/lists/${LIST_ID}/items/${spItemId}/fields`,
@@ -216,6 +249,7 @@ async function handler(req: any, res: any) {
       );
 
       if (!spRes.ok) throw new Error(`SP DELETE failed (${spRes.status}): ${await spRes.text()}`);
+      invalidateUserCache(String(spItemId)); olvidarCuenta(spItemId);
 
       // ── Borrar las suscripciones push del usuario dado de baja ──────────────
       // Status_U='Inactivo' bloquea el LOGIN (api/auth.ts), pero los dos caminos de push filtran

@@ -2793,7 +2793,10 @@ export const useHospitalState = () => {
       // used server-side for precise subscriber filtering and for composing the
       // Catering-specific message (room + floor).
       const originArea      = ticket?.origin      ? rawBeds.find((b: Bed) => b.label === ticket.origin)?.area      : undefined;
-      const destinationArea = ticket?.destination ? rawBeds.find((b: Bed) => b.label === ticket.destination)?.area : undefined;
+      // El sector del destino es el de la cama que QUEDA: al editar el destino, `ticket` todavía trae la
+      // cama vieja, y se guardaba el sector viejo (contra el que el servidor valida el piso de la azafata).
+      const destLabel = updates.destination ?? ticket?.destination;
+      const destinationArea = destLabel ? rawBeds.find((b: Bed) => b.label === destLabel)?.area : undefined;
       // SIN origin/destination: el servidor los escribía tal cual en cama_origen/cama_destino, y un
       // dispositivo con la lista atrasada devolvía el origen que el origen automático acababa de corregir
       // (QA del 20/10, v1.12.1). Cuando cambian, vienen en `updates`.
@@ -2813,6 +2816,12 @@ export const useHospitalState = () => {
       if (r.status === 409) {
         const data = await r.json().catch(() => ({} as any));
         return { ok: false, conflict: { error: data?.error ?? 'Cama destino ya asignada.', conflictingTicketId: data?.conflictingTicketId } };
+      }
+      // Rechazos con motivo (permiso, piso, traslado inexistente, urgencia sin paciente): se muestra lo que
+      // dice el servidor en vez de "error de conexión". Los callers ya revierten y avisan con `conflict.error`.
+      if (r.status === 403 || r.status === 404 || r.status === 422) {
+        const data = await r.json().catch(() => ({} as any));
+        if (data?.error) return { ok: false, conflict: { error: String(data.error) } };
       }
       return { ok: r.ok };
     } catch { return { ok: false }; /* next poll will reconcile */ }

@@ -14,6 +14,7 @@
  * Sin push (no lo pide el flujo). Cada escritura estampa version.
  */
 import { requireAuth } from './jwt.js';
+import { fijarActor, exigirPermiso } from './authz.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 // Chequeo genérico "el rol tiene el permiso" (fail-open si el rol no se resuelve); nació para el pre-ticket.
 import { authzPreTicket as authzPermiso } from './pre-ticket-authz.js';
@@ -55,6 +56,7 @@ async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(200).end();
+  fijarActor(req); // autoría = usuario del token, no la que mande el body (api/authz.ts)
 
   let supa;
   try { supa = getSupabaseAdmin(); }
@@ -111,6 +113,10 @@ async function handler(req: any, res: any) {
   if (req.method === 'POST') {
     const { bedLabel, bedCode, roomCode, area, patientCode, patientName, userId, userName, operador } = req.body ?? {};
     if (!String(bedLabel ?? '').trim()) return res.status(400).json({ error: 'bedLabel is required' });
+    { // mismo permiso que el botón "Iniciar limpieza" del mapa
+      const denied = await exigirPermiso(req, 'limpieza_rutina');
+      if (denied) return res.status(denied.status).json({ error: denied.error });
+    }
 
     try {
       const { data: created, error } = await supa.from('limpiezas_rutina').insert({
@@ -156,6 +162,9 @@ async function handler(req: any, res: any) {
     if (act === 'ANULAR') {
       if (!String(motivo ?? '').trim()) return res.status(400).json({ error: 'La observación es obligatoria para cancelar.' });
       const denied = await authzPermiso(req, 'limpieza_rutina_cancelar');
+      if (denied) return res.status(denied.status).json({ error: denied.error });
+    } else {
+      const denied = await exigirPermiso(req, 'limpieza_rutina'); // "Finalizar": el mismo que la inicia
       if (denied) return res.status(denied.status).json({ error: denied.error });
     }
 
