@@ -9,7 +9,7 @@
 //
 // Al cambiar este literal cambia el hash del bundle (cache-bust). Un cliente que quedó con un build
 // viejo escribe la versión vieja (o '' si es anterior a este feature) → esa es la señal buscada.
-export const APP_VERSION = 'v20261116_1.18.0';
+export const APP_VERSION = 'v20261215_1.18.1';
 
 const FORMATO = /^v(\d{8})_(\d+)\.(\d+)\.(\d+)$/;
 

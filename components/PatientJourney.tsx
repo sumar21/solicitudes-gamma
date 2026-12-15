@@ -37,8 +37,11 @@ interface TicketEvent {
 }
 
 interface PatientJourneyProps {
-  /** Todos los tickets del paciente (activos + históricos). */
+  /** Todos los tickets del paciente (activos + históricos). Puede venir vacío: un paciente con cirugías y sin traslados. */
   patientTickets: Ticket[];
+  /** Nombre y código del paciente: sólo hacen falta cuando `patientTickets` está vacío (cirugía sin traslado). */
+  patientName?: string;
+  patientCode?: string;
   isOpen: boolean;
   onClose: () => void;
   workflowLabels: Record<WorkflowType, string>;
@@ -188,13 +191,12 @@ const CirugiaJourney: React.FC<{ patientCode?: string; isOpen: boolean }> = ({ p
 };
 
 export const PatientJourney: React.FC<PatientJourneyProps> = ({
-  patientTickets, isOpen, onClose, workflowLabels, ubicacionProgal,
+  patientTickets, isOpen, onClose, workflowLabels, ubicacionProgal, patientName, patientCode,
 }) => {
   const [eventsByTicket, setEventsByTicket] = useState<Map<string, TicketEvent[]>>(new Map());
   const [loading, setLoading] = useState(false);
   // Solapa del journey: traslados (default) o cirugías del paciente.
   const [journeyTab, setJourneyTab] = useState<'traslados' | 'cirugias'>('traslados');
-  useEffect(() => { if (isOpen) setJourneyTab('traslados'); }, [isOpen]);
 
   // Episodios ordenados cronológicamente (más antiguo primero) — así se lee como historia.
   const episodes = useMemo(
@@ -202,7 +204,10 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
     [patientTickets],
   );
 
-  const patient = episodes[0];
+  // Al abrir: si el paciente no tiene traslados (sólo cirugías) arranca en la solapa de Cirugías.
+  useEffect(() => { if (isOpen) setJourneyTab(episodes.length > 0 ? 'traslados' : 'cirugias'); }, [isOpen]);
+
+  const patient: Ticket | undefined = episodes[0];
 
   useEffect(() => {
     if (!isOpen || episodes.length === 0) { setEventsByTicket(new Map()); return; }
@@ -230,7 +235,7 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
 
   // ── Resumen del paciente ────────────────────────────────────────────────────
   const summary = useMemo(() => {
-    const code = episodes.find(t => t.patientCode)?.patientCode;
+    const code = episodes.find(t => t.patientCode)?.patientCode ?? patientCode;
     const financier = episodes.find(t => t.financier)?.financier;
     const completed = episodes.filter(t => t.status === TicketStatus.COMPLETED).length;
     const cancelled = episodes.filter(t => t.status === TicketStatus.REJECTED).length;
@@ -276,9 +281,12 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
       }
     }
     return { code, financier, completed, cancelled, active, firstDate, lastDate, currentLocation, currentTone, locationLabel, locationHint };
-  }, [episodes, ubicacionProgal]);
+  }, [episodes, ubicacionProgal, patientCode]);
 
-  if (!patient) return null;
+  // Sin traslados y sin datos del paciente no hay nada que mostrar. Con nombre/código (cirugía sin
+  // traslado) el modal abre igual, en la solapa de Cirugías: antes devolvía null y el botón "no hacía nada".
+  if (!patient && !patientName && !patientCode) return null;
+  const nombre = patient?.patientName ?? patientName ?? 'Paciente';
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
@@ -289,18 +297,20 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
           <DialogHeader className="gap-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <StatusBadge tono="neutro"><History className="size-3" aria-hidden="true" /> Historia de traslados</StatusBadge>
-                  <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Sede {patient.sede}</span>
+                  {patient && <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Sede {patient.sede}</span>}
                 </div>
                 <DialogTitle className="block truncate">
-                  {patient.patientName}
+                  {nombre}
                 </DialogTitle>
                 <DialogDescription className="flex flex-wrap items-center gap-x-3 gap-y-1 md:gap-x-4">
                   {summary.code && <span className="flex items-center gap-1"><Hash className="size-3 shrink-0" aria-hidden="true" /> {summary.code}</span>}
                   {summary.financier && <span className="flex items-center gap-1"><User className="size-3 shrink-0" aria-hidden="true" /> {summary.financier}</span>}
-                  <span className="flex items-center gap-1 tabular-nums">
-                    <Calendar className="size-3 shrink-0" aria-hidden="true" />
-                    {f(summary.firstDate)} – {f(summary.lastDate)}
-                  </span>
+                  {patient && (
+                    <span className="flex items-center gap-1 tabular-nums">
+                      <Calendar className="size-3 shrink-0" aria-hidden="true" />
+                      {f(summary.firstDate)} – {f(summary.lastDate)}
+                    </span>
+                  )}
                 </DialogDescription>
 
             {/* Resumen: conteos (no son KPIs, son el resumen del paciente) + ubicación. Superficies neutras;
@@ -338,7 +348,11 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
               </TabsList>
             </Tabs>
 
-            {journeyTab === 'traslados' && (<>
+            {journeyTab === 'traslados' && !patient && (
+              <Vacio icono={History} titulo="Sin traslados registrados" descripcion="Este paciente no tiene traslados en MediFlow. Sus cirugías están en la otra solapa." className="py-8" />
+            )}
+
+            {journeyTab === 'traslados' && patient && (<>
             {/* CAMINO DE CAMAS */}
             <section>
               <TituloSeccion icono={MapPin}>Camino de camas</TituloSeccion>

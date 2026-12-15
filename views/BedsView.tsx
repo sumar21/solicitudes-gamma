@@ -3344,6 +3344,8 @@ export const BedsView: React.FC<BedsViewProps> = ({ beds, tickets, currentUser, 
           cerrar vuelve al detalle (no cerramos selectedBed al abrirlo). */}
       <PatientJourney
         patientTickets={patientTickets}
+        patientName={selectedBed?.patientName}
+        patientCode={selectedBed?.patientCode}
         ubicacionProgal={selectedBed?.patientCode ? selectedBed.label : undefined}
         isOpen={journeyOpen}
         onClose={() => setJourneyOpen(false)}
