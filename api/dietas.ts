@@ -21,6 +21,7 @@
  */
 import { graphFetch }  from './graph.js';
 import { requireAuth } from './jwt.js';
+import { fijarActor, resolverRol, decidirRol } from './authz.js';
 import { getRoleByName } from './role-cache.js';
 import { getUserAreasById } from './user-cache.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
@@ -123,6 +124,7 @@ async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
+  fijarActor(req); // autoría = usuario del token, no la que mande el body (api/authz.ts)
 
   let supa;
   try { supa = getSupabaseAdmin(); }
@@ -415,6 +417,21 @@ async function handler(req: any, res: any) {
     const { spItemId, bedLabel, comida, action, motivo } = req.body ?? {};
     const nowIso = new Date().toISOString();
 
+    // Permiso (15/12/2026; antes solo el POST lo pedía y cualquier cuenta anulaba o daba por entregada la
+    // bandeja de cualquier paciente). Espeja la pantalla:
+    //   · entregar / pendiente / anular → quien abre el panel de Comandas (módulo) o carga comandas en el mapa.
+    //   · reubicar → además quien confirma la recepción o consolida un traslado: lo dispara su dispositivo
+    //     para que las bandejas pendientes sigan al paciente.
+    {
+      const esReubicar = String(action ?? '') === 'reubicar';
+      const cargaComandas = (perms: string[]) => MEAL_SLOTS_SP.some(c => permitsMealSlotLoad(perms, mealSlotFromSp(c)!));
+      const denegado = decidirRol(await resolverRol(req), role =>
+        role.modules.includes('Gestion Comandas') || cargaComandas(role.permissions)
+          || (esReubicar && ['confirmar_recepcion', 'consolidar'].some(p => role.permissions.includes(p))),
+        'comandas', { userId: String(req.user?.id ?? '') });
+      if (denegado) return res.status(denegado.status).json({ error: denegado.error });
+    }
+
     // ── action 'reubicar' — el traslado del paciente se confirmó ────────────
     // Las bandejas PENDIENTES del paciente (todos los turnos, titular y acompañantes) se mudan a
     // su cama nueva, así Gestión de Comandas y el PDF muestran la habitación de entrega real. Las
@@ -434,7 +451,7 @@ async function handler(req: any, res: any) {
             cama_label: String(bedLabel), cama_codigo: String(bedCode ?? ''),
             habitacion: String(roomCode ?? ''), area: String(area ?? ''),
             version: String(req.body?.version ?? ''),
-          }).in('id', ids);
+          }).in('id', ids).eq('entorno', ENTORNO);
           if (upErr) { console.error('[dietas] reubicar update failed:', upErr.message); return res.status(500).json({ error: upErr.message }); }
           console.log(`[dietas] reubicar: ${aMigrar.length} bandeja(s) pendiente(s) del paciente movida(s) a "${bedLabel}"`);
         }
@@ -474,7 +491,7 @@ async function handler(req: any, res: any) {
       // Un plato ENTREGADO está congelado: no se puede anular directo — hay que volverlo a
       // pendiente primero (paso explícito y auditable). `pendiente` (deshacer) sí se permite.
       if (act === 'anular') {
-        const { data: cur } = await supa.from('comandas').select('status').eq('id', itemId).maybeSingle();
+        const { data: cur } = await supa.from('comandas').select('status').eq('id', itemId).eq('entorno', ENTORNO).maybeSingle();
         if (cur && String(cur.status) === ST_ENTREGADO) {
           return res.status(409).json({
             error: 'comanda_entregada',
@@ -483,7 +500,7 @@ async function handler(req: any, res: any) {
         }
       }
 
-      const { error } = await supa.from('comandas').update({ ...fields, version: String(req.body?.version ?? '') }).eq('id', itemId);
+      const { error } = await supa.from('comandas').update({ ...fields, version: String(req.body?.version ?? '') }).eq('id', itemId).eq('entorno', ENTORNO);
       if (error) { console.error('[dietas] PATCH failed:', error.message, act); return res.status(500).json({ error: 'No se pudo actualizar la comanda.' }); }
       return res.status(200).json({ ok: true, spItemId: itemId, status: fields.status });
     } catch (err: any) {

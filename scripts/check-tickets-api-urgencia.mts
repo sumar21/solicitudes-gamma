@@ -16,9 +16,10 @@ const g = globalThis as any;
 writeFileSync(join(tmp, 'jwt-stub.mjs'), 'export const requireAuth = (h) => h;');
 writeFileSync(join(tmp, 'role-cache-stub.mjs'), `
 export async function getRoleByName() { return { permissions: globalThis.__perms ?? [], filterByFloors: false }; }
+export async function getRolesCached() { return [{ name: 'Rol' }]; } export function invalidateRoleCache() {}
 `);
 writeFileSync(join(tmp, 'user-cache-stub.mjs'), `
-export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: [] }; }
+export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: [] }; } export function invalidateUserCache() {}
 `);
 // api/tickets.ts solo usa effectiveAreaNames de push-utils (que arrastra web-push y gamma-client, este último
 // exige GAMMA_VM_URL al importarse): se stubea. Para estos casos no hay filtro de piso.
@@ -37,7 +38,7 @@ export function getSupabaseAdmin() {
         maybeSingle() { return Promise.resolve({ data: globalThis.__cur ?? null, error: null }); },
         then(res, rej) {
           if (st.op === 'update') globalThis.__ops.push({ op: 'update', fields: st.payload });
-          return Promise.resolve({ data: [], error: null }).then(res, rej);
+          return Promise.resolve({ data: st.op === 'update' ? [{ id_univoco: 'x' }] : [], error: null }).then(res, rej);
         },
       };
       return api;
@@ -132,55 +133,57 @@ for (const [label, b] of [
 
 // coerción: `urgencia` NO booleano no puede "colarse" como urgente salteando las validaciones
 for (const bad of ['t', 'yes', '1', 1, 'true']) {
-  r = await call('POST', urgBody({ urgencia: bad }), { perms: [] });
+  r = await call('POST', urgBody({ urgencia: bad, status: 'Esperando Habitacion' }), { perms: ['crear_ticket'] });
   assert.equal(r.code, 201, `urgencia=${JSON.stringify(bad)}: se trata como traslado común (sin gate de urgencia)`);
   assert.strictEqual(r.ops[0].row.urgencia, false, `urgencia=${JSON.stringify(bad)} queda en false, no se castea a true en la base`);
   assert.notEqual(r.ops[0].row.cama_origen, 'Urgencia / Ingreso directo', 'y no se le aplican los forzados de urgencia');
 }
 
 // un traslado común no se ve afectado
-r = await call('POST', { id: 'T1', patientName: 'X', origin: 'A', destination: 'B', status: 'Esperando Habitacion', workflow: 'INTERNAL' });
+r = await call('POST', { id: 'T1', patientName: 'X', origin: 'A', destination: 'B', status: 'Esperando Habitacion', workflow: 'INTERNAL' }, { perms: ['crear_ticket'] });
 assert.equal(r.code, 201, 'traslado común sin urgencia → 201 como siempre');
 assert.equal(r.ops[0].row.cama_origen, 'A', 'su origen no se pisa');
 
 // ── PATCH: gate de consolidación ─────────────────────────────────────────────
-const urgCur = { urgencia: true, codigo_paciente: null };
-r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado' }, { cur: urgCur });
+const urgCur = { status: 'Por Consolidar', urgencia: true, codigo_paciente: null };
+const CONS = { perms: ['consolidar'] };
+r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado' }, { cur: urgCur, ...CONS });
 assert.equal(r.code, 422, 'consolidar una urgencia sin paciente → 422');
 assert(/paciente vinculado/i.test(r.body.error), 'mensaje claro');
 assert.equal(r.ops.length, 0, 'NO se escribe la consolidación');
 
 // código en blanco / espacios tampoco vale
-r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', patientCode: '   ' }, { cur: urgCur });
+r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', patientCode: '   ' }, { cur: urgCur, ...CONS });
 assert.equal(r.code, 422, 'código en blanco → 422');
 
 // con código en el mismo PATCH → 200 y se graba la identidad real
-r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', patientCode: '888', patientName: 'LOPEZ CARLOS', eventoInternacion: 'HIN-4502' }, { cur: urgCur });
+r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', patientCode: '888', patientName: 'LOPEZ CARLOS', eventoInternacion: 'HIN-4502' }, { cur: urgCur, ...CONS });
 assert.equal(r.code, 200, 'con paciente vinculado → 200');
 const f = r.ops.find(o => o.op === 'update').fields;
 assert.equal(f.codigo_paciente, '888'); assert.equal(f.paciente, 'LOPEZ CARLOS'); assert.equal(f.evento_internacion, 'HIN-4502');
 assert.equal(f.status, 'Consolidado');
 
 // si la fila YA tiene código guardado, consolidar sin reenviarlo es válido
-r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado' }, { cur: { urgencia: true, codigo_paciente: '888' } });
+r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado' }, { cur: { status: 'Por Consolidar', urgencia: true, codigo_paciente: '888' }, ...CONS });
 assert.equal(r.code, 200, 'ya vinculada → se puede consolidar');
 
 // ── PATCH: inmutabilidad del flag ────────────────────────────────────────────
-r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', patientCode: '888', urgencia: false, pacienteDeclarado: 'OTRO' }, { cur: urgCur });
+r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', patientCode: '888', urgencia: false, pacienteDeclarado: 'OTRO' }, { cur: urgCur, ...CONS });
 assert.equal(r.code, 200);
 const f2 = r.ops.find(o => o.op === 'update').fields;
 assert(!('urgencia' in f2) && !('paciente_declarado' in f2), 'urgencia y paciente_declarado NO se pueden pisar por PATCH');
 
 // el flag apagado en el MISMO request no salta el gate (el gate lee la base, no el body)
-r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', urgencia: false }, { cur: urgCur });
+r = await call('PATCH', { id: 'TSL-U1', status: 'Consolidado', urgencia: false }, { cur: urgCur, ...CONS });
 assert.equal(r.code, 422, 'mandar urgencia:false no evita el 422');
 
 // ── regresión: consolidar un traslado COMÚN no cambia ────────────────────────
-r = await call('PATCH', { id: 'T1', status: 'Consolidado' }, { cur: { urgencia: false, codigo_paciente: null } });
+r = await call('PATCH', { id: 'T1', status: 'Consolidado' }, { cur: { status: 'Por Consolidar', urgencia: false, codigo_paciente: null }, ...CONS });
 assert.equal(r.code, 200, 'traslado común sin código → se consolida igual (el gate es solo para urgencias)');
-r = await call('PATCH', { id: 'T1', status: 'Consolidado' }, { cur: null });
-assert.equal(r.code, 200, 'fila inexistente en la lectura previa → no bloquea (fail-open del gate, el update decide)');
-r = await call('PATCH', { id: 'T1', observations: 'x' }, { cur: urgCur });
-assert.equal(r.code, 200, 'un PATCH que no consolida no dispara el gate');
+r = await call('PATCH', { id: 'T1', status: 'Consolidado' }, { cur: null, ...CONS });
+assert.equal(r.code, 404, 'fila inexistente → 404 (ya no se escribe a ciegas)');
+r = await call('PATCH', { id: 'T1', observations: 'x' }, { cur: urgCur, perms: ['editar_ticket'] });
+assert.equal(r.code, 409, 'una urgencia no se edita (se cancela y se recarga)');
+assert.equal(r.ops.length, 0);
 
 console.log('OK — api/tickets urgencia');

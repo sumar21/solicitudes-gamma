@@ -9,11 +9,13 @@
  * staleness (que una azafata recién reasignada sea rechazada/aceptada con un par de
  * minutos de retraso) es benigno.
  */
-import { graphFetch } from './graph.js';
+import { graphFetch, conTecho } from './graph.js';
 
 const SITE_ID = process.env.SHAREPOINT_SITE_ID ?? '';
 const LIST_ID = 'e623ad06-ff62-441f-b67d-666224af5805'; // 00.Usuarios
 const TTL_MS = 2 * 60 * 1000;
+const TTL_FALLO_MS = 10_000; // un fallo no se recuerda 2 min: dejaría al ABM rebotando a un admin
+const TECHO_MS = 5_000;
 
 // Short codes → full Area names (mismo map que api/auth.ts y api/users.ts).
 const AREA_CODES: Record<string, string> = {
@@ -50,12 +52,14 @@ export async function getUserAreasById(id: string): Promise<UserAreas | null> {
   if (cached && cached.exp > now) return cached.data;
 
   try {
-    const res = await graphFetch(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${id}?$expand=fields`);
-    if (!res.ok) {
-      cache.set(id, { data: null, exp: now + TTL_MS });
+    const item = await conTecho((async () => {
+      const res = await graphFetch(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${id}?$expand=fields`);
+      return res.ok ? (await res.json()) as { id: string; fields: Record<string, unknown> } : null;
+    })(), TECHO_MS);
+    if (!item) {
+      cache.set(id, { data: null, exp: now + TTL_FALLO_MS });
       return null;
     }
-    const item = (await res.json()) as { id: string; fields: Record<string, unknown> };
     const f = item.fields ?? {};
     const data: UserAreas = {
       id: String(item.id),
@@ -65,6 +69,7 @@ export async function getUserAreasById(id: string): Promise<UserAreas | null> {
     cache.set(id, { data, exp: now + TTL_MS });
     return data;
   } catch {
+    cache.set(id, { data: null, exp: Date.now() + TTL_FALLO_MS });
     return null;
   }
 }

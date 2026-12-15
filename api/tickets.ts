@@ -8,6 +8,11 @@
  * POST /api/tickets          → crear ticket  { ...Ticket, originAreaName, destinationAreaName }
  * PATCH /api/tickets         → actualizar    { id|spItemId, ...campos, originArea, destinationArea }
  *
+ * AUTORIZACIÓN (15/12/2026): cada alta y cada cambio exige en el SERVIDOR el permiso de esa acción
+ * (crear_ticket, confirmar_limpieza, iniciar_traslado, confirmar_recepcion, consolidar, cancelar_ticket,
+ * editar_ticket, *_pre_ticket) y valida la transición contra el estado GUARDADO del traslado — no contra
+ * flags del body. Ver `clasificarCambio` más abajo. Antes solo lo gateaba la UI.
+ *
  * Escribe con el cliente admin (service_role). El push YA NO sale de acá: lo dispara un Database
  * Webhook sobre public.traslados → Edge Function notify-push (Fase D). El cliente lee por Realtime;
  * este GET queda para ?all=1 (Monitor/Historial) y ?patientCode= (historia por cama), on-demand.
@@ -15,10 +20,9 @@
 import { requireAuth } from './jwt.js';
 import { Ticket, TicketStatus, WorkflowType, SedeType, BedStatus, ORIGEN_URGENCIA, MOVIMIENTO_URGENCIA } from '../types.js';
 import { effectiveAreaNames } from './push-utils.js';
-import { getRoleByName } from './role-cache.js';
-import { getUserAreasById } from './user-cache.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 import { authzPreTicket } from './pre-ticket-authz.js';
+import { resolverRol, decidirPermiso, exigirPermiso, fijarActor } from './authz.js';
 import { SIN_SALIR, validarReubicarOrigen, validarRestablecerDestino } from './ticket-origen.js';
 
 const ENTORNO = (process.env.ENTORNO ?? 'TESTING').trim();
@@ -133,6 +137,93 @@ async function findDestinationConflict(
   return data?.[0]?.id_univoco ? String(data[0].id_univoco) : undefined;
 }
 
+// ── Clasificación de un PATCH genérico ────────────────────────────────────────
+// Qué ACCIÓN es un cambio se decide con el estado guardado (`cur`) y el estado pedido — nunca con flags
+// del body. Cada tipo tiene su permiso y su lista de columnas escribibles. Puro y exportado para testearlo.
+type FilaActual = { status?: string | null; urgencia?: boolean | null; intervino_azafata?: string | null; cama_destino?: string | null };
+export type Cambio =
+  | { tipo: 'sin_cambio' }
+  | { tipo: 'invalido'; status: number; error: string }
+  | { tipo: 'azafata'; permisos: string[]; extremo: 'origin' | 'dest'; cambiaDestino: false }
+  | { tipo: 'consolidar' | 'cancelar'; permisos: string[]; cambiaDestino: false }
+  | { tipo: 'editar' | 'completar'; permisos: string[]; cambiaDestino: boolean };
+
+const CAMBIO_ESTADO = { status: 409, error: 'El traslado cambió de estado; recargá.' } as const;
+
+export function clasificarCambio(cur: FilaActual, updates: Partial<Ticket>): Cambio {
+  const actual = String(cur.status ?? '');
+  const nuevo = updates.status != null ? String(updates.status) : '';
+  const cerrado = actual === TicketStatus.COMPLETED || actual === TicketStatus.REJECTED;
+  const cambiaDestino = updates.destination != null && String(updates.destination) !== String(cur.cama_destino ?? '');
+
+  if (cerrado) {
+    // Reintento de un cierre que ya quedó (se cortó la respuesta): no es un error.
+    if (nuevo === actual) return { tipo: 'sin_cambio' };
+    return { tipo: 'invalido', status: 409, error: 'El traslado ya está cerrado; recargá.' };
+  }
+  if (nuevo === TicketStatus.PRESOLICITUD && actual !== TicketStatus.PRESOLICITUD) {
+    return { tipo: 'invalido', status: 400, error: 'Para volver a pre-ticket usá "Restablecer destino".' };
+  }
+
+  if (nuevo === TicketStatus.REJECTED) {
+    // Pre-ticket: permiso configurable (Coordinadora, Admisión…). Urgencia: también quien la cargó.
+    const permisos = actual === TicketStatus.PRESOLICITUD ? ['cancelar_pre_ticket']
+      : cur.urgencia === true ? ['cancelar_ticket', 'cancelar_pre_ticket'] : ['cancelar_ticket'];
+    return { tipo: 'cancelar', permisos, cambiaDestino: false };
+  }
+  if (nuevo === TicketStatus.COMPLETED) {
+    if (actual !== TicketStatus.WAITING_CONSOLIDATION) return { tipo: 'invalido', ...CAMBIO_ESTADO };
+    return { tipo: 'consolidar', permisos: ['consolidar'], cambiaDestino: false };
+  }
+
+  // Pasos de la azafata (sin elegir otra cama): cada uno desde su estado anterior.
+  if (!cambiaDestino && nuevo && nuevo !== actual) {
+    if (nuevo === TicketStatus.IN_TRANSIT && actual === TicketStatus.WAITING_ROOM) {
+      return { tipo: 'azafata', permisos: ['confirmar_limpieza'], extremo: 'dest', cambiaDestino: false };
+    }
+    if (nuevo === TicketStatus.IN_TRANSPORT) {
+      if (actual !== TicketStatus.IN_TRANSIT) return { tipo: 'invalido', ...CAMBIO_ESTADO };
+      return { tipo: 'azafata', permisos: ['iniciar_traslado'], extremo: 'origin', cambiaDestino: false };
+    }
+    if (nuevo === TicketStatus.WAITING_CONSOLIDATION) {
+      if (actual !== TicketStatus.IN_TRANSPORT && actual !== TicketStatus.IN_TRANSIT) return { tipo: 'invalido', ...CAMBIO_ESTADO };
+      return { tipo: 'azafata', permisos: ['confirmar_recepcion'], extremo: 'dest', cambiaDestino: false };
+    }
+  }
+  // Doble toque / reintento de un paso de azafata que ya quedó: nada que hacer.
+  if (!cambiaDestino && nuevo && nuevo === actual && String(updates.intervenedByHostess ?? '') === 'SI') return { tipo: 'sin_cambio' };
+
+  // Lo que queda es configurar el destino de un pre-ticket o editar el traslado (Admisión).
+  const estadosDeDestino: string[] = [TicketStatus.WAITING_ROOM, TicketStatus.IN_TRANSIT];
+  if (nuevo && nuevo !== actual && !(cambiaDestino && estadosDeDestino.includes(nuevo))) {
+    return { tipo: 'invalido', ...CAMBIO_ESTADO };
+  }
+  if (actual === TicketStatus.PRESOLICITUD) {
+    // Con destino + estado es la conversión a traslado (completar_pre_ticket). Sin destino, una edición de sus datos.
+    return cambiaDestino
+      ? (nuevo ? { tipo: 'completar', permisos: ['completar_pre_ticket'], cambiaDestino: true }
+               : { tipo: 'invalido', status: 400, error: 'Configurar el destino necesita el estado del traslado.' })
+      : { tipo: 'editar', permisos: ['editar_ticket', 'completar_pre_ticket'], cambiaDestino: false };
+  }
+  if (cur.urgencia === true) return { tipo: 'invalido', status: 409, error: 'Las urgencias no se editan: cancelá el ticket y volvé a cargarlo.' };
+  if (String(cur.intervino_azafata ?? '').trim().toUpperCase() === 'SI') {
+    return { tipo: 'invalido', status: 409, error: 'No se puede editar: la azafata ya intervino en este traslado.' };
+  }
+  if (actual !== TicketStatus.WAITING_ROOM && actual !== TicketStatus.IN_TRANSIT) return { tipo: 'invalido', ...CAMBIO_ESTADO };
+  return { tipo: 'editar', permisos: ['editar_ticket'], cambiaDestino };
+}
+
+// Columnas que cada tipo de cambio puede escribir. Nunca: id_univoco, autoría (created_*), created_at,
+// urgencia / paciente_declarado (se deciden al crear), cama de origen (la mueve "origen automático").
+const COLS_DESTINO = ['cama_destino', 'cama_destino_codigo', 'cama_destino_status', 'hab_compartida', 'status', 'observaciones'];
+const COLUMNAS_POR_CAMBIO: Record<Exclude<Cambio['tipo'], 'sin_cambio' | 'invalido'>, string[]> = {
+  azafata:    ['status', 'cama_destino_status', 'cama_origen_status'],
+  consolidar: ['status', 'cama_origen_status'],
+  cancelar:   ['status', 'motivo_cancelacion'],
+  completar:  COLS_DESTINO,
+  editar:     [...COLS_DESTINO, 'workflow', 'motivo_cambio', 'financiador'],
+};
+
 // ── Handler ──────────────────────────────────────────────────────────────────
 async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -140,6 +231,7 @@ async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
+  fijarActor(req); // autoría de los eventos = usuario del token (api/authz.ts)
 
   let supa: ReturnType<typeof getSupabaseAdmin>;
   try { supa = getSupabaseAdmin(); }
@@ -244,11 +336,28 @@ async function handler(req: any, res: any) {
       if ('urgencia' in row) row.urgencia = row.urgencia === true;
       if ('hab_compartida' in row) row.hab_compartida = row.hab_compartida === true;
       // Pre-ticket (status 'Presolicitud'): exige el permiso crear_pre_ticket (la Coordinadora).
-      // El resto de los altos siguen gateados client-side por crear_ticket (sin cambios).
       if (String(row.status) === TicketStatus.PRESOLICITUD) {
         const denied = await authzPreTicket(req, 'crear_pre_ticket');
         if (denied) return res.status(denied.status).json({ error: denied.error });
+      } else if (row.urgencia !== true) {
+        // Traslado normal: exige crear_ticket (antes solo lo gateaba la UI) y solo puede nacer en los dos
+        // estados que calcula el alta según la cama destino. "Por Consolidar" sin `urgencia` se salteaba
+        // el circuito entero (y el gate de urgencia de abajo); "Consolidado" / "Cancelado" inventaban historia.
+        const denied = await exigirPermiso(req, 'crear_ticket');
+        if (denied) return res.status(denied.status).json({ error: denied.error });
+        if (String(row.status) !== TicketStatus.WAITING_ROOM && String(row.status) !== TicketStatus.IN_TRANSIT) {
+          return res.status(400).json({ error: 'Estado inicial inválido para un traslado.' });
+        }
+        if (!row.cama_origen || !row.cama_destino) return res.status(400).json({ error: 'El traslado necesita cama de origen y de destino.' });
       }
+      // Autoría y tiempos los pone el SERVIDOR: quién creó sale del token (no del body, que permitía cargar
+      // un traslado a nombre de otro) y la hora es la de la base (la del cliente movía los KPIs del Monitor).
+      // `operador` (persona identificada en una cuenta compartida) sí viene del cliente: es autodeclarado.
+      row.created_by = req.user?.name ? String(req.user.name) : (row.created_by ?? null);
+      row.created_by_id = Number(req.user?.id) || null;
+      delete row.created_at;   // default now() de la tabla
+      delete row.completed_at; // un traslado no nace cerrado
+      row.intervino_azafata = 'NO';
       // Urgencia / ingreso directo: el paciente va directo a la cama y todavía no está internado. El ticket
       // nace en "Por Consolidar", con nombre libre y SIN código de paciente (se vincula al consolidar).
       // Se exige el mismo permiso que el pre-ticket (la Coordinadora) y se fuerzan los campos que el
@@ -291,7 +400,6 @@ async function handler(req: any, res: any) {
       // Nombres de área reales (para que el webhook filtre por piso). No están en Ticket.
       if (originAreaName !== undefined) row.cama_origen_area = originAreaName ? String(originAreaName) : null;
       if (destinationAreaName !== undefined) row.cama_destino_area = destinationAreaName ? String(destinationAreaName) : null;
-      // created_at: gana el valor del cliente (ticketToRow lo mapea si vino); si no, default now().
 
       // upsert(onConflict id_univoco,entorno, ignoreDuplicates) = idempotencia nativa (reemplaza
       // createTicketIdempotent). Un conflicto del ÍNDICE DE CAMA DESTINO (otro índice) NO lo tapa
@@ -406,97 +514,80 @@ async function handler(req: any, res: any) {
         return res.status(200).json({ ok: true });
       }
 
-      // Conversión de un pre-ticket (Admisión configura destino): si la fila está en 'Presolicitud',
-      // exige completar_pre_ticket. Solo consultamos el estado actual cuando el update PARECE una
-      // conversión (trae destino + status y NO es una acción de azafata) → costo acotado.
-      if (updates.destination && updates.status && updates.intervenedByHostess !== 'SI') {
-        const { data: cur } = await supa.from('traslados').select('status')
-          .eq('id_univoco', idUnivoco).eq('entorno', ENTORNO).limit(1).maybeSingle();
-        if (cur?.status === TicketStatus.PRESOLICITUD) {
-          const denied = await authzPreTicket(req, 'completar_pre_ticket');
-          if (denied) return res.status(denied.status).json({ error: denied.error });
-        }
-      }
+      // ── Cambio genérico: se clasifica contra el estado GUARDADO y se exige el permiso de esa acción ──
+      const { data: cur } = await supa.from('traslados')
+        .select('status, urgencia, codigo_paciente, intervino_azafata, cama_destino, cama_origen_area, cama_destino_area')
+        .eq('id_univoco', idUnivoco).eq('entorno', ENTORNO).limit(1).maybeSingle();
+      if (!cur) return res.status(404).json({ error: 'Traslado no encontrado.' });
 
-      // Cancelación de un pre-ticket: el update lo pasa a 'Cancelado' SIN destino (distinto de la
-      // conversión de arriba, que trae destino). Si la fila está en 'Presolicitud', exige
-      // cancelar_pre_ticket (mismo seam fail-open que el resto de la app; el gating de UI ya lo pide).
-      if (updates.status === TicketStatus.REJECTED && !updates.destination) {
-        const { data: cur } = await supa.from('traslados').select('status')
-          .eq('id_univoco', idUnivoco).eq('entorno', ENTORNO).limit(1).maybeSingle();
-        if (cur?.status === TicketStatus.PRESOLICITUD) {
-          const denied = await authzPreTicket(req, 'cancelar_pre_ticket');
-          if (denied) return res.status(denied.status).json({ error: denied.error });
-        }
-      }
+      const cambio = clasificarCambio(cur, updates);
+      if (cambio.tipo === 'sin_cambio') return res.status(200).json({ ok: true, unchanged: true });
+      if (cambio.tipo === 'invalido') return res.status(cambio.status).json({ error: cambio.error });
+
+      const rol = await resolverRol(req);
+      const denegado = decidirPermiso(rol, cambio.permisos, { userId: String(req.user?.id ?? '') });
+      if (denegado) return res.status(denegado.status).json({ error: denegado.error });
 
       // Consolidar una URGENCIA exige un paciente REAL: sin código de PROGAL el ticket (y su trayectoria)
-      // quedaría flotando, asociado a un nombre libre. Se enforça acá y no sólo en el modal: un PATCH
-      // directo con un token válido lo saltearía. Mismo criterio que el gate de consentimiento de cirugía
-      // (api/cirugia.ts): la regla vive en el servidor, la UI sólo la hace cómoda.
-      if (updates.status === TicketStatus.COMPLETED) {
-        const { data: cur } = await supa.from('traslados').select('urgencia, codigo_paciente')
-          .eq('id_univoco', idUnivoco).eq('entorno', ENTORNO).limit(1).maybeSingle();
-        if (cur?.urgencia === true) {
-          const codigo = String(updates.patientCode ?? cur.codigo_paciente ?? '').trim();
-          if (!codigo) {
-            return res.status(422).json({ error: 'Una urgencia necesita un paciente vinculado (código de PROGAL) para consolidarse.' });
-          }
+      // quedaría flotando, asociado a un nombre libre. Se enforça acá y no sólo en el modal.
+      if (cambio.tipo === 'consolidar' && cur.urgencia === true) {
+        const codigo = String(updates.patientCode ?? cur.codigo_paciente ?? '').trim();
+        if (!codigo) {
+          return res.status(422).json({ error: 'Una urgencia necesita un paciente vinculado (código de PROGAL) para consolidarse.' });
         }
       }
 
-      // ── Enforcement de piso para acciones de azafata (SIN CAMBIOS respecto de SP) ──
-      // Una azafata solo puede ejecutar acciones de su(s) piso(s). Regla HRA (Sala de Espera):
-      // si el extremo requerido es HRA, se usa el piso real del otro extremo. Solo aplica a roles
-      // con filterByFloors; admin/admisión quedan exentos.
-      const HOSTESS_ACTION_ENDPOINT: Partial<Record<TicketStatus, 'origin' | 'dest'>> = {
-        [TicketStatus.IN_TRANSIT]: 'dest',            // confirmar limpieza (azafata destino)
-        [TicketStatus.IN_TRANSPORT]: 'origin',        // iniciar traslado (azafata origen)
-        [TicketStatus.WAITING_CONSOLIDATION]: 'dest', // confirmar recepción (azafata destino)
-      };
-      const endpoint = updates.status ? HOSTESS_ACTION_ENDPOINT[updates.status] : undefined;
-      if (updates.intervenedByHostess === 'SI' && endpoint) {
-        const userId = String(req.user?.id ?? '');
-        const userAreas = await getUserAreasById(userId);
-        const roleCfg = userAreas?.perfil ? await getRoleByName(userAreas.perfil) : null;
-        const areas = userAreas?.assignedAreas ?? [];
+      // ── Piso de la azafata ──
+      // Una azafata solo ejecuta acciones de su(s) piso(s). Regla HRA (Sala de Espera): si el extremo
+      // requerido es HRA, se usa el piso real del otro extremo. Solo aplica a roles con filterByFloors.
+      // Vale para TODA acción de azafata, la mande como la mande el cliente: antes dependía de que el body
+      // trajera intervenedByHostess:'SI', y omitirlo salteaba el control (auditoría 15/12/2026).
+      if (cambio.tipo === 'azafata' && rol.estado === 'ok' && rol.role.filterByFloors) {
+        const areas = rol.areas;
         const hasAll = areas.length >= 9; // mismo criterio "full access" que push-utils
-        if (roleCfg?.filterByFloors && areas.length && !hasAll) {
-          // Sector GUARDADO en el traslado primero; el que manda el cliente solo si no hay guardado. Antes era solo
-          // el del cliente: con el mapa del dispositivo incompleto llegaba vacío y el control dejaba pasar
-          // (una azafata del 5° marcó "Habitación lista" de un traslado UCO → 6°, 27/10/2026).
-          const { data: guardado } = await supa.from('traslados').select('cama_origen_area, cama_destino_area')
-            .eq('id_univoco', idUnivoco).eq('entorno', ENTORNO).limit(1).maybeSingle();
+        // Sin sectores cargados en el ABM no se recorta: la app se los hace elegir al entrar (AreaSelectionModal)
+        // y el servidor no los conoce. Igual que hasta ahora.
+        if (areas.length && !hasAll) {
+          // Sector GUARDADO en el traslado primero; el que manda el cliente solo si no hay guardado (una
+          // azafata del 5° marcó "Habitación lista" de un traslado UCO → 6° con el mapa incompleto, 27/10/2026).
           const { origin, dest } = effectiveAreaNames(
-            guardado?.cama_origen_area || originArea || undefined,
-            guardado?.cama_destino_area || destinationArea || undefined,
+            cur.cama_origen_area || originArea || undefined,
+            cur.cama_destino_area || destinationArea || undefined,
           );
-          const requiredArea = endpoint === 'origin' ? origin : dest;
+          const requiredArea = cambio.extremo === 'origin' ? origin : dest;
           if (requiredArea && !areas.includes(requiredArea)) {
-            console.warn(`[tickets] PATCH 403 — user=${userId} areas=[${areas.join(',')}] requiredArea="${requiredArea}" status=${updates.status}`);
+            console.warn(`[tickets] PATCH 403 — user=${req.user?.id} areas=[${areas.join(',')}] requiredArea="${requiredArea}" status=${updates.status}`);
             return res.status(403).json({ error: 'No autorizado: el traslado no pertenece a tus pisos asignados.' });
           }
         }
       }
 
-      const fields = ticketToRow(updates);
-      delete fields.id_univoco; // no reescribir la clave de join
-      // La urgencia se decide al crear y no se puede apagar después (saltearía el gate de consolidación),
-      // ni reescribir lo que tipeó Coordinación (queda como constancia de lo declarado).
-      delete fields.urgencia;
-      delete fields.paciente_declarado;
+      // Solo las columnas que esa acción puede tocar (lista por tipo de cambio): el resto del body se ignora.
+      const todas = ticketToRow(updates);
+      const fields: Record<string, unknown> = {};
+      for (const col of COLUMNAS_POR_CAMBIO[cambio.tipo]) if (todas[col] !== undefined) fields[col] = todas[col];
+      // Paciente real de una urgencia: solo al consolidarla (es el vínculo con PROGAL).
+      if (cambio.tipo === 'consolidar' && cur.urgencia === true) {
+        for (const col of ['paciente', 'codigo_paciente', 'evento_internacion']) if (todas[col] !== undefined) fields[col] = todas[col];
+      }
+      if (cambio.tipo === 'azafata') fields.intervino_azafata = 'SI';
+      // Cierre: la hora la pone el servidor (la del cliente movía los tiempos del Monitor).
+      if (cambio.tipo === 'consolidar' || cambio.tipo === 'cancelar') fields.completed_at = new Date().toISOString();
       fields.last_actor_id = Number(req.user?.id) || null; // quién hizo la acción → excludeUser del webhook
       fields.version = String(req.body?.version ?? ''); // versión del build del cliente que hizo el cambio
-      if (originArea !== undefined) fields.cama_origen_area = originArea ? String(originArea) : null;
-      if (destinationArea !== undefined) fields.cama_destino_area = destinationArea ? String(destinationArea) : null;
+      // Sector de las camas: es contra lo que se valida el piso de la azafata y por donde filtra el push.
+      // Un sector ya guardado NO se pisa desde el body (una azafata lo reescribía a su piso y pasaba el
+      // control); solo se completa si falta, o se actualiza cuando en este mismo cambio se elige otro destino.
+      if (originArea && !cur.cama_origen_area) fields.cama_origen_area = String(originArea);
+      if (cambio.cambiaDestino) fields.cama_destino_area = destinationArea ? String(destinationArea) : null;
+      else if (destinationArea && !cur.cama_destino_area) fields.cama_destino_area = String(destinationArea);
 
-      // Acción de azafata sobre un pedido que ya no está en circuito (volvió a Presolicitud por "Restablecer
-      // destino", o se cerró): con la lista atrasada, "Habitación lista" revivía el pre-ticket con la cama
-      // que se le había dado a otro paciente (QA del 20/10, v1.12.1). Se exige que siga en circuito.
-      const accionAzafata = updates.intervenedByHostess === 'SI' && !!endpoint;
-      let q = supa.from('traslados').update(fields).eq('id_univoco', idUnivoco).eq('entorno', ENTORNO);
-      if (accionAzafata) {
-        q = q.not('status', 'in', `(${TicketStatus.PRESOLICITUD},${TicketStatus.COMPLETED},${TicketStatus.REJECTED})`);
+      // CAS por el estado leído: si otro dispositivo lo cambió en el medio, no se pisa (409 y recarga).
+      // Cubre también la acción de azafata sobre un pedido que volvió a Presolicitud por "Restablecer
+      // destino" o que se cerró (QA del 20/10, v1.12.1).
+      let q = supa.from('traslados').update(fields).eq('id_univoco', idUnivoco).eq('entorno', ENTORNO)
+        .eq('status', String(cur.status));
+      if (cambio.tipo === 'azafata') {
         // Y sobre el MISMO destino que veía la azafata: si se restableció y se reconfiguró a otra cama, "Iniciar
         // traslado" con la grilla atrasada mandaba al paciente a una cama que nadie preparó (QA 26/10, v1.13.0).
         // Clientes viejos no lo mandan → sin filtro.
@@ -504,7 +595,7 @@ async function handler(req: any, res: any) {
         if (typeof expectedDestination === 'string' && expectedDestination) q = q.eq('cama_destino', expectedDestination);
       }
       const { data: upd, error } = await q.select('id_univoco');
-      if (!error && accionAzafata && !upd?.length) {
+      if (!error && !upd?.length) {
         return res.status(409).json({ error: 'El traslado cambió (se restableció o se modificó el destino, se canceló o se cerró); recargá.' });
       }
       if (error) {

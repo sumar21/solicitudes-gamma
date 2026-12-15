@@ -15,6 +15,7 @@ import {
   getToken, fetchPatientDetails, fetchEventDetails, getEventCached, setEventCache,
 } from './gamma-client.js';
 import { buildPatientData, buildEventData, type EnrichResult } from './enrich-core.js';
+import { esPacienteInternado } from './internados.js';
 
 // ── Cache de paciente (TTL largo). Para el EVENTO usamos el cache compartido
 // de gamma-client.ts (getEventCached) — así /api/beds y este endpoint pegan al
@@ -43,6 +44,13 @@ async function handler(req: any, res: any) {
 
   if (!patientCode) {
     return res.status(400).json({ error: 'patientCode required' });
+  }
+
+  // Solo pacientes internados hoy (api/internados.ts). `false` = las dos fuentes respondieron y el código no
+  // está: no es una cama del mapa. Si no se pudo verificar, se sigue como siempre.
+  if ((await esPacienteInternado(patientCode)) === false) {
+    console.warn(`[bed-enrich] código fuera del mapa pedido por user=${req.user?.id}`);
+    return res.status(404).json({ error: 'Paciente no encontrado en el mapa de camas.' });
   }
 
   const now = Date.now();

@@ -123,7 +123,10 @@ interface Params {
 
 Deno.serve(async (req: Request) => {
   // Autorización: header secreto configurado en el Database Webhook.
-  if (WEBHOOK_SECRET && req.headers.get('x-webhook-secret') !== WEBHOOK_SECRET) {
+  // Falla CERRADO: sin WEBHOOK_SECRET configurado no se atiende a nadie (antes, sin el secreto, la función
+  // aceptaba cualquier llamada y un anónimo podía mandar push falsos al personal). Verificado 15/12/2026:
+  // el secreto está cargado y el Database Webhook manda el header.
+  if (!WEBHOOK_SECRET || req.headers.get('x-webhook-secret') !== WEBHOOK_SECRET) {
     return new Response('unauthorized', { status: 401 });
   }
   let payload: any;

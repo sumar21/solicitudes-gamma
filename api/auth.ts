@@ -8,6 +8,7 @@
  */
 
 import { graphFetch } from './graph.js';
+import { verificarPassword, hashActivo, esHash, hashPassword } from './password.js';
 import { signToken }  from './jwt.js';
 import { checkRateLimit, recordFailure, resetRateLimit, buildAuthKey } from './rate-limit.js';
 import { getRoleByName } from './role-cache.js';
@@ -86,7 +87,10 @@ export default async function handler(req: any, res: any) {
     // usuario de app (UsuarioApp_Usr) como el correo (Mail_U) en el mismo campo, así
     // los directores pueden ingresar con su mail sin saber su "usuario".
     const safeValue = String(username).replace(/'/g, "''");
+    // Aplicacion_U: 00.Usuarios es compartida con otras aplicaciones. Sin esta condición, una cuenta de otra app
+    // con perfil "Admin" entraba a MediFlow como Admin (15/12/2026). Las altas del ABM ya la graban.
     const filter = [
+      `fields/Aplicacion_U eq 'Traslados'`,
       `fields/Status_U eq 'Activo'`,
       `(fields/UsuarioApp_Usr eq '${safeValue}' or fields/Mail_U eq '${safeValue}')`,
     ].join(' and ');
@@ -119,9 +123,19 @@ export default async function handler(req: any, res: any) {
     const spId   = String(match.id);
 
     // Verificar contraseña
-    if (String(fields.Password_Usr ?? '') !== password) {
+    // Acepta la clave guardada en texto plano (formato actual) o hasheada, en tiempo constante (api/password.ts).
+    const guardada = String(fields.Password_Usr ?? '');
+    if (!verificarPassword(guardada, password)) {
       await recordFailure(rateKey);
       return res.status(401).json({ error: 'Contraseña incorrecta' });
+    }
+    // Con PASSWORD_HASH=1, una clave que todavía está en texto plano se convierte a hash en este login.
+    // Best-effort: si falla la escritura, el login sigue (se reintenta en el próximo).
+    if (hashActivo() && !esHash(guardada)) {
+      graphFetch(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${spId}/fields`,
+        { method: 'PATCH', body: JSON.stringify({ Password_Usr: hashPassword(String(password)) }) })
+        .then(r => { if (!r.ok) console.error('[api/auth] no se pudo convertir la clave a hash:', r.status); })
+        .catch(e => console.error('[api/auth] no se pudo convertir la clave a hash:', e?.message ?? e));
     }
 
     // Login exitoso → reset del contador
