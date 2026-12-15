@@ -16,6 +16,7 @@
  * en vez de crear un cliente que falle opaco en la primera query.
  */
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { fetchConTecho } from './supabase-fetch.js';
 
 // Se leen las envs DENTRO de las funciones (no a nivel módulo) para no depender del orden de
 // carga: en dev-server las envs se cargan antes de importar los api/, pero un import temprano
@@ -42,6 +43,7 @@ export function getSupabaseAdmin(): SupabaseClient {
   }
   client = createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
+    global: { fetch: fetchConTecho }, // tiempo máximo por consulta
   });
   return client;
 }
