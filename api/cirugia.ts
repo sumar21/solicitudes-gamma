@@ -18,6 +18,7 @@
  * ⚠️ Push: NO se emite en esta fase (va en F6). Sin llamadas a push-utils todavía.
  */
 import { requireAuth } from './jwt.js';
+import { alcanceDe, OTRO_SECTOR, enAlcance, areaDeCama, pacienteEnAlcance } from './alcance.js';
 import { fijarActor } from './authz.js';
 import { fetchEventDetails, getToken } from './gamma-client.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
@@ -69,6 +70,9 @@ const ACCION_PERMISO: Record<string, string> = {
 };
 
 /** Fila Supabase (snake_case) → CirugiaTraslado (camelCase, shape lean sin columnas server-only). */
+const cirugiaEnAlcance = (alc: Awaited<ReturnType<typeof alcanceDe>>, r: any): boolean =>
+  enAlcance(alc, r.area, areaDeCama(r.cama_origen), areaDeCama(r.cama_destino));
+
 function rowToCirugia(r: any) {
   return {
     id:                 String(r.id),
@@ -205,7 +209,8 @@ async function handler(req: any, res: any) {
       if (to)   q = q.lte('fecha_cierre', `${to}T23:59:59Z`);
       const { data, error } = await q;
       if (error) { console.error('[cirugia] history GET failed:', error.message); return res.status(200).json({ cirugias: [] }); }
-      return res.status(200).json({ cirugias: (data ?? []).map(rowToCirugia) });
+      const alc = await alcanceDe(req);
+      return res.status(200).json({ cirugias: (data ?? []).filter((r: any) => cirugiaEnAlcance(alc, r)).map(rowToCirugia) });
     } catch (err: any) {
       console.error('[cirugia] history GET error:', err);
       return res.status(200).json({ cirugias: [] });
@@ -237,6 +242,7 @@ async function handler(req: any, res: any) {
   // ── GET — todas las rondas de un paciente (trayectoria) ───────────────────
   if (req.method === 'GET' && String(req.query?.paciente ?? '') !== '') {
     try {
+      if (!(await pacienteEnAlcance(await alcanceDe(req), req.query.paciente))) return res.status(200).json({ cirugias: [] });
       const { data, error } = await supa.from('cirugia_traslados').select('*')
         .eq('entorno', ENTORNO).eq('paciente_codigo', String(req.query.paciente)).limit(500);
       if (error) { console.error('[cirugia] paciente GET failed:', error.message); return res.status(200).json({ cirugias: [] }); }
@@ -284,7 +290,10 @@ async function handler(req: any, res: any) {
           .filter(c => c.paciente_codigo != null && String(c.paciente_codigo).trim())
           .map(c => ({ pacienteCodigo: String(c.paciente_codigo).trim(), eventKey: c.event_key != null ? String(c.event_key) : undefined }));
       } catch (e: any) { console.error('[cirugia] GET completadas:', e?.message ?? e); }
-      return res.status(200).json({ cirugias: rows.map(r => ({ ...rowToCirugia(r), pasos: pasosById.get(String(r.id)) ?? {} })), completadas });
+      // De otro sector: sin nombre. La fila viaja porque la operatoria sigue al paciente por su código (PROGAL
+      // pudo haberlo pasado recién a una cama de este piso).
+      const alc = await alcanceDe(req);
+      return res.status(200).json({ cirugias: rows.map(r => ({ ...rowToCirugia(r), ...(cirugiaEnAlcance(alc, r) ? {} : { pacienteNombre: OTRO_SECTOR }), pasos: pasosById.get(String(r.id)) ?? {} })), completadas });
     } catch (err: any) {
       console.error('[cirugia] GET error:', err);
       return res.status(200).json({ cirugias: [] });

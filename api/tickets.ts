@@ -23,6 +23,7 @@ import { effectiveAreaNames } from './push-utils.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 import { authzPreTicket } from './pre-ticket-authz.js';
 import { resolverRol, decidirPermiso, exigirPermiso, fijarActor } from './authz.js';
+import { alcanceDe, exigirModulo, trasladoEnAlcance, anonimizarTraslado, pacienteEnAlcance } from './alcance.js';
 import { SIN_SALIR, validarReubicarOrigen, validarRestablecerDestino } from './ticket-origen.js';
 
 const ENTORNO = (process.env.ENTORNO ?? 'TESTING').trim();
@@ -250,6 +251,13 @@ async function handler(req: any, res: any) {
       const from = isDay(req.query?.from) ? String(req.query.from) : '';
       const to   = isDay(req.query?.to)   ? String(req.query.to)   : '';
 
+      // Alcance de lectura (api/alcance.ts): el histórico y la búsqueda son de Monitor / Historial / Operativa.
+      const alc = await alcanceDe(req);
+      if (search || fetchAll) {
+        const denegado = exigirModulo(alc, 'Home', 'Historial', 'Operativa');
+        if (denegado) return res.status(denegado.status).json({ error: denegado.error });
+      }
+
       let data: Record<string, any>[] | null = null;
       let error: { message: string } | null = null;
 
@@ -315,11 +323,21 @@ async function handler(req: any, res: any) {
       }
       if (error) throw new Error(`Supabase GET failed: ${error.message}`);
 
-      const tickets = (data ?? []).map(rowToTicket);
+      let tickets: Ticket[];
+      if (!alc.areas) tickets = (data ?? []).map(rowToTicket);
+      else if (search || fetchAll) tickets = (data ?? []).filter(r => trasladoEnAlcance(alc, r)).map(rowToTicket);
+      else if (patientCode) {
+        // Trayectoria de un paciente: completa si es (o fue) de sus sectores.
+        const ok = (data ?? []).some(r => trasladoEnAlcance(alc, r)) || await pacienteEnAlcance(alc, patientCode);
+        tickets = ok ? (data ?? []).map(rowToTicket) : [];
+      } else {
+        // Lista viva: los de otros sectores van sin identificar (hacen falta para saber qué camas están tomadas).
+        tickets = (data ?? []).map(r => trasladoEnAlcance(alc, r) ? rowToTicket(r) : anonimizarTraslado(rowToTicket(r)));
+      }
 
       // ETag: hash de ids + campos editables/estado. Una edición de destino/observación (sin
       // mover el status) igual invalida el cache. Útil para ?all=1 on-demand.
-      const etag = `"${simpleHash(tickets.map(t => `${t.id}:${t.status}:${t.destination ?? ''}:${t.destinationBedStatus ?? ''}:${t.observations ?? ''}:${t.changeReason ?? ''}:${t.workflow ?? ''}:${t.financier ?? ''}:${t.intervenedByHostess ?? ''}:${t.patientCode ?? ''}:${t.habCompartida ? 1 : 0}:${t.urgencia ? 1 : 0}`).join('|'))}"`;
+      const etag = `"${simpleHash(tickets.map(t => `${t.id}:${t.status}:${t.destination ?? ''}:${t.destinationBedStatus ?? ''}:${t.observations ?? ''}:${t.changeReason ?? ''}:${t.workflow ?? ''}:${t.financier ?? ''}:${t.intervenedByHostess ?? ''}:${t.patientCode ?? ''}:${t.habCompartida ? 1 : 0}:${t.urgencia ? 1 : 0}`).join('|') + (alc.areas ? `#${[...alc.areas].sort().join(',')}` : ''))}"`;
       res.setHeader('ETag', etag);
       if (req.headers?.['if-none-match'] === etag) return res.status(304).end();
 

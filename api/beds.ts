@@ -19,6 +19,7 @@
 
 import { createHash } from 'node:crypto';
 import { requireAuth } from './jwt.js';
+import { alcanceDe, camasParaAlcance } from './alcance.js';
 import {
   getToken, GAMMA_BASE, simpleHash, fetchWithTimeout, GAMMA_TIMEOUT_MS,
   GammaBed, GammaSector,
@@ -407,4 +408,30 @@ async function handler(req: any, res: any) {
   }
 }
 
-export default requireAuth(handler);
+/**
+ * Cuentas limitadas por piso: el mapa se arma igual para todos (cache compartido) y recién al responder se anonimiza
+ * lo de otros sectores (api/alcance.ts). Con ETag propio: el del cache compartido identifica el mapa completo.
+ */
+async function handlerConAlcance(req: any, res: any) {
+  const alc = await alcanceDe(req);
+  if (!alc.areas) return handler(req, res);
+  const inm = String(req.headers?.['if-none-match'] ?? '').replace(/^W\//, '');
+  let code = 200, cuerpo: any;
+  const captura: any = {
+    setHeader(k: string, v: string) { if (k.toLowerCase() !== 'etag') res.setHeader(k, v); return captura; },
+    status(c: number) { code = c; return captura; },
+    json(b: any) { cuerpo = b; return captura; },
+    end() { return captura; },
+  };
+  await handler({ ...req, method: req.method, query: req.query, user: req.user, headers: { ...req.headers, 'if-none-match': undefined } }, captura);
+  if (!Array.isArray(cuerpo?.beds)) return res.status(code).json(cuerpo ?? {});
+  const beds = await camasParaAlcance(alc, cuerpo.beds);
+  if (code === 200 && !cuerpo.partial) { // un mapa parcial va sin ETag (ver handler)
+    const etag = `"${createHash('sha1').update(JSON.stringify(beds)).digest('base64url')}"`;
+    res.setHeader('ETag', etag);
+    if (inm === etag) return res.status(304).end();
+  }
+  return res.status(code).json({ ...cuerpo, beds });
+}
+
+export default requireAuth(handlerConAlcance);
