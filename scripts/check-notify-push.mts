@@ -44,7 +44,7 @@ await build({
 
 // ── "Deno" mínimo + base fake ────────────────────────────────────────────────
 // Supabase inyecta la secret key nueva como JSON en SUPABASE_SECRET_KEYS (clave `default`).
-const baseEnv: Record<string, string> = { VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv', SUPABASE_URL: 'http://x', SUPABASE_SECRET_KEYS: JSON.stringify({ default: 'k' }) };
+const baseEnv: Record<string, string> = { VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv', SUPABASE_URL: 'http://x', SUPABASE_SECRET_KEYS: JSON.stringify({ default: 'k' }), WEBHOOK_SECRET: 'secreto-webhook' };
 const env: Record<string, string> = { ...baseEnv };
 g.Deno = { env: { get: (k: string) => env[k] }, serve: (h: any) => { g.__handler = h; } };
 g.__sent = []; g.__inserts = [];
@@ -81,10 +81,16 @@ await import(pathToFileURL(out).href);
 const handler = g.__handler as (req: Request) => Promise<Response>;
 assert(typeof handler === 'function', 'el módulo debe registrar el handler con Deno.serve');
 
+// Sin el header secreto (o con uno distinto) no se atiende a nadie (falla cerrado, 15/12/2026).
+for (const headers of [{}, { 'x-webhook-secret': 'otro' }] as Record<string, string>[]) {
+  const sinSecreto = await handler(new Request('http://x', { method: 'POST', headers, body: '{}' }));
+  assert.equal(sinSecreto.status, 401, 'sin el secreto del webhook → 401');
+}
+
 let seq = 0;
 async function fire(payload: any) {
   g.__sent = []; g.__inserts = [];
-  const res = await handler(new Request('http://x', { method: 'POST', body: JSON.stringify(payload) }));
+  const res = await handler(new Request('http://x', { method: 'POST', headers: { 'x-webhook-secret': 'secreto-webhook' }, body: JSON.stringify(payload) }));
   const text = await res.text();
   let json: any = null; try { json = JSON.parse(text); } catch { /* texto plano */ }
   const to = (g.__sent as any[]).map(s => s.endpoint).sort();

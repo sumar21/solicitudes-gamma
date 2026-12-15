@@ -10,6 +10,7 @@
  * POST { ticketId, status, texto, usuario, usuarioId } → crea una observación
  */
 import { requireAuth } from './jwt.js';
+import { fijarActor } from './authz.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 
 const ENTORNO = (process.env.ENTORNO ?? 'TESTING').trim();
@@ -22,6 +23,7 @@ async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
+  fijarActor(req); // autoría = usuario del token, no la que mande el body (api/authz.ts)
 
   let supa;
   try { supa = getSupabaseAdmin(); }

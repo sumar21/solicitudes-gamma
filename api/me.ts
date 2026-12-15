@@ -15,9 +15,8 @@
  * muda de forma permanente y silenciosa (subAreaMatches), así que el único arreglo era pedirle
  * a la persona que se deslogueara. Ahora el poll de 60s la sana sola.
  *
- * ponytail: refresca la CONFIG por roleName (el rol al que el user ya pertenece). Si un admin
- * REASIGNA al user a otro rol distinto, ese cambio se toma recién al re-loguear — caso raro;
- * `user.perfil` ya expone el rol vigente en SP para cuando se quiera cerrar también ese hueco.
+ * Si un admin REASIGNA al usuario a otro rol, se devuelve la config del rol nuevo (el de 00.Usuarios); el
+ * `roleName` que manda el cliente queda como respaldo si esa lectura falla.
  */
 import { requireAuth } from './jwt.js';
 import { getRoleByName } from './role-cache.js';
@@ -34,8 +33,6 @@ async function handler(req: any, res: any) {
   const roleName = String(req.query?.roleName ?? '').trim();
   if (!roleName) return res.status(400).json({ error: 'roleName required' });
 
-  const cfg = await getRoleByName(roleName);
-
   // Sectores vigentes del usuario del token. `getUserAreasById` devuelve null cuando la lectura de
   // SP FALLA (≠ de un usuario sin sectores, que devuelve assignedAreas: []). Esa distinción es
   // crítica: mandamos `user: null` ante un fallo para que el front CONSERVE los sectores que ya
@@ -43,6 +40,11 @@ async function handler(req: any, res: any) {
   // sectores vacíos y dejaría el dispositivo mudo — justo el bug que este endpoint viene a cerrar.
   const areas = await getUserAreasById(String(req.user?.id ?? ''));
   const user = areas ? { assignedAreas: areas.assignedAreas, perfil: areas.perfil } : null;
+
+  // Rol VIGENTE del usuario (15/12/2026): si lo pasaron a otro rol con la sesión abierta, la pantalla tiene que
+  // mostrar los botones del nuevo — el servidor ya decide con ese, y los viejos rebotarían con 403. Si no se
+  // pudo leer, vale el que pide el cliente, como antes.
+  const cfg = (areas?.perfil ? await getRoleByName(areas.perfil) : null) ?? await getRoleByName(roleName);
 
   // rol borrado/renombrado → front mantiene la config actual, pero los sectores igual se refrescan.
   if (!cfg) return res.status(200).json({ role: null, user });

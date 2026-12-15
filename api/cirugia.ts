@@ -18,6 +18,8 @@
  * ⚠️ Push: NO se emite en esta fase (va en F6). Sin llamadas a push-utils todavía.
  */
 import { requireAuth } from './jwt.js';
+import { fijarActor } from './authz.js';
+import { fetchEventDetails, getToken } from './gamma-client.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 import { authzCirugia } from './cirugia-authz.js';
 import { cirugiaBedBusyMessage, resolveAltaChoque, type LiveCirugiaRow } from './cirugia-conflict.js';
@@ -90,6 +92,66 @@ function rowToCirugia(r: any) {
 }
 
 /**
+ * Internación del paciente según el SERVIDOR, para el candado de consentimiento. Fuente: enrich_camas (la
+ * misma tabla de la que sale el tipo en el mapa), que el cron refresca cada 15 min.
+ *
+ * El detalle de la cama consulta PROGAL en vivo, así que la pantalla puede saber algo que la tabla todavía no:
+ * Admisión acaba de pasar al paciente a Quirúrgica, o reingresó con otro evento. Cuando lo que dice la
+ * pantalla no coincide con la tabla se confirma contra el evento en vivo; y si PROGAL no responde, vale la
+ * pantalla, como siempre — nunca se frena una cirugía legítima por un dato atrasado.
+ *
+ * null = el servidor no tiene con qué contradecir al cliente → el caller usa el body.
+ */
+type Internacion = { pacienteCodigo: string; eventKey: string; esQ: boolean };
+const EVENT_KEY = /^[A-Za-z0-9_-]{1,64}$/;
+async function internacionServidor(
+  supa: any, pacienteCodigo: unknown, eventKey: unknown, cama: unknown, clienteDiceQ: boolean,
+): Promise<Internacion | null> {
+  const pcode = pacienteCodigo != null ? String(pacienteCodigo).trim() : '';
+  const ekey = EVENT_KEY.test(String(eventKey ?? '').trim()) ? String(eventKey).trim() : '';
+  const camaLabel = String(cama ?? '').trim();
+  const aFila = (r: any): Internacion | null => {
+    const ek = String(r?.event_key ?? '').trim(), pc = String(r?.patient_code ?? '').trim();
+    if (!EVENT_KEY.test(ek) || !pc) return null;
+    const p = r.payload && typeof r.payload === 'object' ? r.payload : {};
+    return { pacienteCodigo: pc, eventKey: ek, esQ: String(p.admissionTypeCode ?? '').trim().toUpperCase() === 'Q' };
+  };
+  let fila: Internacion | null = null;
+  try {
+    let q = supa.from('enrich_camas').select('event_key, patient_code, payload').eq('entorno', ENTORNO).eq('status', 'Activo');
+    if (pcode) q = q.eq('patient_code', pcode);
+    else if (camaLabel) q = q.eq('payload->>cama', camaLabel);
+    else return null;
+    const { data } = await q.order('updated_at', { ascending: false }).limit(5);
+    const filas = ((data ?? []) as any[]).map(aFila).filter((f): f is Internacion => !!f);
+    fila = filas.find(f => f.eventKey === ekey) ?? filas[0] ?? null;
+  } catch (e: any) {
+    console.error('[cirugia] internacionServidor:', e?.message ?? e);
+    return null;
+  }
+  // Sin código de paciente en el request: lo único confiable es la fila de la cama.
+  if (!pcode) return fila;
+  const coincide = !!fila && (!ekey || fila.eventKey === ekey) && (fila.esQ || !clienteDiceQ);
+  if (coincide) return fila;
+
+  // No coincide (o no hay fila): se le pregunta a PROGAL por el evento que dice la pantalla.
+  const corte = (ekey || fila?.eventKey || '').match(/^(.+)-(\d+)$/);
+  if (!corte) return fila;
+  // Con techo: la VM de PROGAL a veces se cuelga y del otro lado hay alguien esperando el botón.
+  const ev = await Promise.race([
+    getToken('obtenereventointernacion').then(t => fetchEventDetails(t, corte[1], Number(corte[2]))).catch(() => null),
+    new Promise<null>(r => setTimeout(() => r(null), 6_000)),
+  ]);
+  if (!ev) return null; // PROGAL no respondió → vale la pantalla
+  const evPaciente = String(ev.EVE_PACIENTE ?? '').trim();
+  if (/^\d+$/.test(evPaciente) && /^\d+$/.test(pcode) && Number(evPaciente) !== Number(pcode)) {
+    // El evento es de OTRO paciente: no se acepta lo que dice el body. (Solo si los dos son códigos comparables.)
+    return fila ?? { pacienteCodigo: pcode, eventKey: '', esQ: false };
+  }
+  return { pacienteCodigo: pcode, eventKey: corte[0], esQ: String(ev.EVE_TIPO_INTERNACION ?? '').trim().toUpperCase() === 'Q' };
+}
+
+/**
  * Registra una transición en el detalle (public.cirugia_eventos) — append-only. `tipo` = la acción/
  * estado alcanzado; `meta` lleva el contexto (camaOrigen, camaDestino, motivo, estadoResultante).
  * Best-effort a propósito: la fuente de verdad es el estado en cirugia_traslados. Si el log falla, se
@@ -120,6 +182,7 @@ async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
+  fijarActor(req); // autoría = usuario del token, no la que mande el body (api/authz.ts)
 
   let supa;
   try { supa = getSupabaseAdmin(); }
@@ -299,11 +362,16 @@ async function handler(req: any, res: any) {
     // (`${EVE_ORIGEN}-${EVE_NUMERO}`, ver lib/utils.bedEventKey).
     // Las filas con event_key NULL (previas a la columna, o cama sin el dato) siguen contando SIEMPRE:
     // ante falta de dato nunca desbloqueamos de más.
-    const pcode = pacienteCodigo != null ? String(pacienteCodigo).trim() : '';
+    // Tipo de internación y evento salen del SERVIDOR cuando los tiene (15/12/2026): antes eran lo que mandara
+    // el body, así que alcanzaba con declarar "Q" + un evento inventado, u omitir el código de paciente, para
+    // saltear el consentimiento. `internacionServidor` lee la misma tabla de la que el mapa saca el tipo
+    // (enrich_camas) y, si no coincide con la pantalla, confirma con PROGAL en vivo.
+    const clienteDiceQ = String(admissionTypeCode ?? '').trim().toUpperCase() === 'Q' || String(tipo ?? '').trim().toLowerCase() === 'quirúrgica';
+    const srv = await internacionServidor(supa, pacienteCodigo, eventKey, camaOrigen, clienteDiceQ);
+    const pcode = (pacienteCodigo != null ? String(pacienteCodigo).trim() : '') || (srv?.pacienteCodigo ?? '');
     if (pcode) {
-      const esQ = String(admissionTypeCode ?? '').trim().toUpperCase() === 'Q'
-        || String(tipo ?? '').trim().toLowerCase() === 'quirúrgica';
-      const ekeyRaw = eventKey != null ? String(eventKey).trim() : '';
+      const esQ = srv ? srv.esQ : clienteDiceQ;
+      const ekeyRaw = srv ? srv.eventKey : (eventKey != null ? String(eventKey).trim() : '');
       // El .or() de abajo interpola la clave DENTRO de la gramática de filtros de PostgREST, donde
       // la coma y los paréntesis son separadores. Sólo se acepta la forma real del EventKey
       // (`HIN-70952`); cualquier otra cosa se descarta y se cae al chequeo amplio — que es el lado
@@ -335,7 +403,7 @@ async function handler(req: any, res: any) {
         paciente_nombre: pacienteNombre != null ? String(pacienteNombre) : null,
         cama_origen: String(camaOrigen),
         // Internación en la que ocurre esta cirugía — acota el gate de consentimiento (ver arriba).
-        event_key: eventKey != null && String(eventKey).trim() !== '' ? String(eventKey).trim() : null,
+        event_key: srv?.eventKey || (eventKey != null && String(eventKey).trim() !== '' ? String(eventKey).trim() : null),
         area: area != null ? String(area) : null,
         tipo: tipo != null ? String(tipo) : null,
         estado: 'LISTO_PARA_CIRUGIA',

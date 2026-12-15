@@ -15,9 +15,10 @@ const g = globalThis as any;
 writeFileSync(join(tmp, 'jwt-stub.mjs'), 'export const requireAuth = (h) => h;');
 writeFileSync(join(tmp, 'role-cache-stub.mjs'), `
 export async function getRoleByName() { return { permissions: globalThis.__perms ?? [], filterByFloors: !!globalThis.__floors }; }
+export async function getRolesCached() { return [{ name: 'Rol' }]; } export function invalidateRoleCache() {}
 `);
 writeFileSync(join(tmp, 'user-cache-stub.mjs'), `
-export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: globalThis.__floors ?? [] }; }
+export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: globalThis.__floors ?? [] }; } export function invalidateUserCache() {}
 `);
 writeFileSync(join(tmp, 'push-utils-stub.mjs'), 'export const effectiveAreaNames = (o, d) => ({ origin: o, dest: d });');
 // Cada query registra tabla, operación, payload y filtros. El UPDATE devuelve __updRows filas (CAS).
@@ -148,33 +149,51 @@ assert(r.code === 200 && r.ops.find(o => o.op === 'update').filters.some((x: any
 // ── Acción de azafata sobre un pedido fuera de circuito (QA v1.12.1) ─────────
 // Con la lista atrasada, "Habitación lista" sobre un pre-ticket al que le restablecieron el destino lo revivía.
 const habLista = { id: 'TSL-2', status: 'Habitacion Lista', intervenedByHostess: 'SI', destinationBedStatus: 'Asignada' };
-r = await patch(habLista, { perms: [], updRows: 0 });
-assert.equal(r.code, 409, 'el UPDATE no aplicó (Presolicitud/cerrado) → 409');
+const HL = ['confirmar_limpieza'];
+const enEspera = { status: 'Esperando Habitacion', cama_destino: 'Habitacion 501 HPR - Cama 01' };
+// La fila ya no está "Esperando Habitación" (volvió a Presolicitud / se cerró) → no se escribe.
+r = await patch(habLista, { perms: HL, cur: { ...enEspera, status: 'Presolicitud' } });
+assert(r.code === 409 && r.ops.length === 0, 'pre-ticket restablecido → 409 sin escribir');
+r = await patch(habLista, { perms: HL, cur: { ...enEspera, status: 'Cancelado' } });
+assert(r.code === 409 && r.ops.length === 0, 'cerrado → 409 sin escribir');
+// Carrera: cambió entre la lectura y el UPDATE → el CAS por estado no aplica → 409.
+r = await patch(habLista, { perms: HL, cur: enEspera, updRows: 0 });
+assert.equal(r.code, 409, 'el UPDATE no aplicó (CAS) → 409');
 const u3 = r.ops.find(o => o.op === 'update');
-assert(u3.filters.some((x: any[]) => x[0] === 'not' && x[1] === 'status' && x[2] === 'in' && /Presolicitud/.test(x[3]) && /Cancelado/.test(x[3]) && /Consolidado/.test(x[3])), 'filtro: fuera de Presolicitud/cerrados');
-r = await patch(habLista, { perms: [], updRows: 1 });
+assert(u3.filters.some((x: any[]) => x[0] === 'eq' && x[1] === 'status' && x[2] === 'Esperando Habitacion'), 'CAS por el estado leído');
+r = await patch(habLista, { perms: HL, cur: enEspera, updRows: 1 });
 assert.equal(r.code, 200, 'en circuito → 200');
 assert(!r.ops.find(o => o.op === 'update').filters.some((x: any[]) => x[0] === 'eq' && x[1] === 'cama_destino'), 'cliente viejo (sin expectedDestination): sin filtro por destino');
 // Con expectedDestination (QA 26/10): si Admisión restableció y reconfiguró a otra cama, el UPDATE no aplica → 409.
-r = await patch({ ...habLista, expectedDestination: 'Habitacion 501 HPR - Cama 01' }, { perms: [], updRows: 0 });
+r = await patch({ ...habLista, expectedDestination: 'Habitacion 501 HPR - Cama 01' }, { perms: HL, cur: enEspera, updRows: 0 });
 assert.equal(r.code, 409, 'destino cambiado → 409');
 assert(r.ops.find(o => o.op === 'update').filters.some((x: any[]) => x[0] === 'eq' && x[1] === 'cama_destino' && x[2] === 'Habitacion 501 HPR - Cama 01'), 'filtro por el destino que veía la azafata');
-// Una acción de Admisión (sin intervenedByHostess) no lleva ese filtro.
-r = await patch({ id: 'TSL-2', observations: 'x' }, { perms: [], updRows: 0 });
-assert(r.code === 200 && !r.ops.find(o => o.op === 'update').filters.some((x: any[]) => x[0] === 'not'), 'edición de Admisión: sin filtro de azafata');
+// Una edición de Admisión no lleva el filtro por destino.
+r = await patch({ id: 'TSL-2', observations: 'x' }, { perms: ['editar_ticket'], cur: enEspera });
+assert(r.code === 200 && !r.ops.find(o => o.op === 'update').filters.some((x: any[]) => x[0] === 'eq' && x[1] === 'cama_destino'), 'edición de Admisión: sin filtro de azafata');
 
 // ── Piso de la azafata con el sector GUARDADO (caso real 27/10/2026) ─────────
 // La azafata del 5° marcó "Habitación lista" de un traslado UCO → 623 (6°): su celular no tenía esas camas en el
 // mapa y mandó el sector vacío; el control lo dejaba pasar. Ahora usa el sector guardado en el traslado.
 const P5 = 'Internacion 5° Piso HPR', P6 = 'Internacion 6° Piso HPR';
-const guardado = { cama_origen_area: 'Unidad Coronaria HPR', cama_destino_area: P6 };
-r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI' }, { floors: [P5, 'Recepción Admision y Altas de Internacion HPR'], cur: guardado });
+const guardado = { ...enEspera, cama_origen_area: 'Unidad Coronaria HPR', cama_destino_area: P6 };
+r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI' }, { perms: HL, floors: [P5, 'Recepción Admision y Altas de Internacion HPR'], cur: guardado });
 assert(r.code === 403 && !r.ops.some(o => o.op === 'update'), 'sin sector en el body: usa el guardado (6°) → 403');
-r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI', destinationArea: P5 }, { floors: [P5], cur: guardado });
+r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI', destinationArea: P5 }, { perms: HL, floors: [P5], cur: guardado });
 assert.equal(r.code, 403, 'el guardado manda sobre el que manda el celular');
-r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI' }, { floors: [P6], cur: guardado });
+r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI' }, { perms: HL, floors: [P6], cur: guardado });
 assert.equal(r.code, 200, 'la azafata del 6° puede');
-r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI', destinationArea: P6 }, { floors: [P6], cur: { cama_origen_area: null, cama_destino_area: null } });
+r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', intervenedByHostess: 'SI', destinationArea: P6 }, { perms: HL, floors: [P6], cur: { ...enEspera, cama_origen_area: null, cama_destino_area: null } });
 assert.equal(r.code, 200, 'fila sin sector guardado: usa el del celular (como antes)');
+
+// ── Auditoría 15/12/2026: el control de piso NO depende de lo que mande el cliente ──
+// Sin el flag intervenedByHostess el control se salteaba entero.
+r = await patch({ id: 'TSL-56', status: 'Habitacion Lista' }, { perms: HL, floors: [P5], cur: guardado });
+assert(r.code === 403 && r.ops.length === 0, 'sin el flag: el piso se controla igual → 403');
+// Y el sector guardado no se puede reescribir desde el body para pasar después.
+r = await patch({ id: 'TSL-56', status: 'Habitacion Lista', destinationArea: P6, originArea: P6 }, { perms: HL, floors: [P6], cur: guardado });
+const u5 = r.ops.find(o => o.op === 'update').payload;
+assert(r.code === 200 && !('cama_destino_area' in u5) && !('cama_origen_area' in u5), 'el sector guardado no se pisa desde el body');
+assert.equal(u5.intervino_azafata, 'SI', 'la intervención la marca el servidor, no el flag');
 
 console.log('OK — api/tickets: origen automático + restablecer destino');

@@ -1,7 +1,8 @@
 /**
  * /api/push-subscribe — alta/baja de suscripciones Web Push en Supabase public.push_subscriptions.
  *
- * POST   (requiere auth): body { endpoint, keys:{p256dh,auth}, userId, role, assignedAreas, sede }
+ * POST   (requiere auth): body { endpoint, keys:{p256dh,auth} }. Usuario, rol, sectores y sede salen del
+ *        token y de 00.Usuarios — lo que mande el body en userId / role / assignedAreas se ignora.
  *        UPSERT por endpoint. El índice UNIQUE(endpoint) garantiza UNA fila por dispositivo:
  *        el bug de suscripciones duplicadas (que en SP requería findRowsByEndpoint + dedup manual
  *        + prunePerUser, todo racy) se vuelve estructuralmente imposible. Actualiza last_seen_at
@@ -13,32 +14,65 @@
  */
 import { requireAuth } from './jwt.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
+import { getUserAreasById } from './user-cache.js';
 
 const ENTORNO = (process.env.ENTORNO ?? 'TESTING').trim();
 
-// assignedAreas puede llegar como array (nuevo) o como string ';'-joined (compat con el cliente
-// actual). En Supabase la columna es text[]; normalizamos siempre a array.
+/** El cliente manda los sectores como string ';'-joined (o array). */
 function toAreas(x: unknown): string[] {
   if (Array.isArray(x)) return x.map(String).filter(Boolean);
   return String(x ?? '').split(';').map(s => s.trim()).filter(Boolean);
 }
 
+/** El endpoint es una URL a la que el servidor después hace POST (web-push): solo https. */
+function endpointValido(endpoint: unknown): endpoint is string {
+  if (typeof endpoint !== 'string' || endpoint.length > 2048) return false;
+  try { return new URL(endpoint).protocol === 'https:'; } catch { return false; }
+}
+
 async function handlePost(req: any, res: any) {
-  const { endpoint, keys, userId, role, assignedAreas, sede } = req.body ?? {};
+  const { endpoint, keys } = req.body ?? {};
   if (!endpoint || !keys) return res.status(400).json({ error: 'endpoint and keys required' });
+  if (!endpointValido(endpoint)) return res.status(400).json({ error: 'endpoint inválido' });
+  if (typeof keys !== 'object' || typeof keys.p256dh !== 'string' || typeof keys.auth !== 'string') {
+    return res.status(400).json({ error: 'keys inválidas' });
+  }
+  // IDENTIDAD DEL SERVIDOR, NUNCA DEL BODY (15/12/2026). `user_role` y `assigned_areas` deciden qué push
+  // recibe el dispositivo (los tres senders filtran por esas columnas): si los declara el cliente, cualquier
+  // cuenta se anota con el rol de Admisión y sin sectores y recibe los push de todo el hospital, con nombre
+  // de paciente. El usuario sale del token; rol y sectores, de 00.Usuarios (user-cache, 2 min).
+  // El body sigue trayendo userId / role / assignedAreas (clientes ya desplegados): se ignoran.
+  const userId = String(req.user?.id ?? '');
+  if (!userId) return res.status(401).json({ error: 'Token sin usuario' });
+  const base = {
+    endpoint,
+    keys: { p256dh: keys.p256dh, auth: keys.auth }, // jsonb { p256dh, auth }
+    last_seen_at: new Date().toISOString(),
+    version: String(req.body?.version ?? ''), // versión del build del cliente (captura en login/heartbeat)
+  };
   try {
     const supa = getSupabaseAdmin();
+    const vigente = await getUserAreasById(userId);
+    if (!vigente) {
+      // SharePoint no respondió: NO se inventa rol ni sectores (sectores vacíos = recibe todo). Si el
+      // dispositivo ya tiene su fila de ESTE usuario, se refresca solo el heartbeat y conserva lo que tenía;
+      // si no, 503 y el próximo heartbeat del cliente (cada pocos minutos) lo reintenta.
+      const { data: upd, error } = await supa.from('push_subscriptions').update(base)
+        .eq('endpoint', endpoint).eq('user_id', userId).eq('entorno', ENTORNO).select('endpoint');
+      if (error) console.error('[push-subscribe] heartbeat sin rol falló:', error.message);
+      if (upd?.length) return res.status(200).json({ ok: true, pendiente: true });
+      return res.status(503).json({ error: 'No se pudo verificar el usuario; se reintenta solo.' });
+    }
     const { error } = await supa.from('push_subscriptions').upsert(
       {
-        endpoint: String(endpoint),
-        keys,                              // jsonb { p256dh, auth }
-        user_id: String(userId ?? ''),
-        user_role: String(role ?? ''),
-        assigned_areas: toAreas(assignedAreas),
-        sede: String(sede ?? 'HPR'),
+        ...base,
+        user_id: userId,
+        user_role: vigente.perfil,
+        // Sin sectores en el ABM valen los que eligió en la app: vacío significa "recibe todos", así que esto
+        // solo puede recortar, nunca ampliar.
+        assigned_areas: vigente.assignedAreas.length ? vigente.assignedAreas : toAreas(req.body?.assignedAreas),
+        sede: String(req.user?.sede ?? 'HPR'),
         entorno: ENTORNO,
-        last_seen_at: new Date().toISOString(),
-        version: String(req.body?.version ?? ''), // versión del build del cliente (captura en login/heartbeat)
       },
       { onConflict: 'endpoint' },          // UNIQUE(endpoint) → alta idempotente, sin duplicados
     );
@@ -49,7 +83,7 @@ async function handlePost(req: any, res: any) {
     return res.status(200).json({ ok: true });
   } catch (err: any) {
     console.error('[push-subscribe] POST error:', err);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: 'Failed to save subscription' });
   }
 }
 

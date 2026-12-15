@@ -13,8 +13,8 @@ const tmp = mkdtempSync(join(tmpdir(), 'limpieza-revertir-'));
 const g = globalThis as any;
 writeFileSync(join(tmp, 'jwt-stub.mjs'), 'export const requireAuth = (h) => h;');
 writeFileSync(join(tmp, 'push-stub.mjs'), 'export async function sendPushToSubscribers(p) { globalThis.__push.push(p); }');
-writeFileSync(join(tmp, 'role-cache-stub.mjs'), 'export async function getRoleByName() { return { permissions: globalThis.__perms ?? [], filterByFloors: false }; }');
-writeFileSync(join(tmp, 'user-cache-stub.mjs'), "export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: [] }; }");
+writeFileSync(join(tmp, 'role-cache-stub.mjs'), 'export async function getRoleByName() { return { permissions: globalThis.__perms ?? [], filterByFloors: false }; }\nexport async function getRolesCached() { return [{ name: "Rol" }]; } export function invalidateRoleCache() {}');
+writeFileSync(join(tmp, 'user-cache-stub.mjs'), "export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: [] }; } export function invalidateUserCache() {}");
 // Tabla en memoria: select/eq/limit sobre __rows; update/insert la modifican.
 writeFileSync(join(tmp, 'supabase-admin-stub.mjs'), `
 export function getSupabaseAdmin() {
@@ -94,10 +94,23 @@ r = await call('PATCH', { spItemId: 'a1', reason: 'CANCELADA', observacion: ' ',
 assert(r.code === 400 && g.__rows[0].status === 'Activo', 'sin observación → 400');
 r = await call('PATCH', { spItemId: 'a1', reason: 'CANCELADA', observacion: 'estaba sucia', userName: 'Admin', operador: 'Lucas' }, ['limpieza_rutina_cancelar']);
 assert(r.code === 200 && g.__rows[0].status === 'Inactivo' && g.__rows[0].motivo_cierre === 'CANCELADA: estaba sucia — Admin (Lucas)', 'cancelada con observación y quién');
-// Los cierres de siempre no cambian (sin permiso nuevo).
+// Cada cierre manual pide el permiso de SU botón (auditoría 15/12/2026); los automáticos, ninguno.
 g.__rows.push({ id: 'a2', entorno: 'TESTING', cama_label: 'X', status: 'Activo', motivo_cierre: null });
-r = await call('PATCH', { spItemId: 'a2', reason: 'CONSOLIDADO' }, []);
-assert(r.code === 200 && g.__rows[1].motivo_cierre === 'CONSOLIDADO', 'consolidar sigue igual');
+r = await call('PATCH', { spItemId: 'a2', reason: 'CONSOLIDADO' }, ['confirmar_limpieza']);
+assert(r.code === 403 && g.__rows[1].status === 'Activo', 'consolidar sin consolidar_limpieza → 403');
+r = await call('PATCH', { spItemId: 'a2', reason: 'CONSOLIDADO' }, ['consolidar_limpieza']);
+assert(r.code === 200 && g.__rows[1].motivo_cierre === 'CONSOLIDADO', 'consolidar con su permiso sigue igual');
+g.__rows.push({ id: 'a3', entorno: 'TESTING', cama_label: 'Y', status: 'Activo', motivo_cierre: null });
+r = await call('PATCH', { spItemId: 'a3' }, ['consolidar_limpieza']);
+assert(r.code === 403 && g.__rows[2].status === 'Activo', '"Deshacer" sin confirmar_limpieza / limpieza_revertir → 403');
+r = await call('PATCH', { spItemId: 'a3' }, ['limpieza_revertir']);
+assert(r.code === 200 && g.__rows[2].motivo_cierre === 'ANULADA', '"Deshacer" con limpieza_revertir → 200');
+g.__rows.push({ id: 'a4', entorno: 'TESTING', cama_label: 'Z', status: 'Activo', motivo_cierre: null });
+r = await call('PATCH', { spItemId: 'a4', reason: 'TICKET' }, []);
+assert(r.code === 200 && g.__rows[3].motivo_cierre === 'TICKET', 'el auto-cierre por traslado lo hace cualquier dispositivo');
+// "Marcar limpia" pide confirmar_limpieza.
+r = await call('POST', { ...base, bedLabel: 'Habitación 600 HPR - Cama 01' }, ['limpieza_revertir']);
+assert.equal(r.code, 403, 'marcar limpia sin confirmar_limpieza → 403');
 
 // ── Overlay del mapa (mergeBeds real) ─────────────────────────────────────────
 const cama = (status: string) => ({ id: C517, label: C517, area: 'Internacion 5° Piso HPR', status });

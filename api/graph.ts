@@ -16,6 +16,7 @@ export async function getGraphToken(): Promise<string> {
     `https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token`,
     {
       method: 'POST',
+      signal: AbortSignal.timeout(10_000), // sin techo, un login de Microsoft colgado colgaba a todos los que esperan el token
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type:    'client_credentials',
@@ -53,6 +54,16 @@ export async function graphFetch(path: string, init?: RequestInit): Promise<Resp
 }
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+/** Techo para una lectura COMPLETA (token + Graph + body). Los chequeos de cuenta y permisos corren en cada
+ *  request: si Microsoft se cuelga (no responde, en vez de fallar), tienen que rendirse rápido y dejar pasar. */
+export function conTecho<T>(p: Promise<T>, ms: number): Promise<T> {
+  let t: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    p,
+    new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`sin respuesta en ${ms} ms`)), ms); }),
+  ]).finally(() => clearTimeout(t));
+}
 
 // SharePoint/Graph throttlean (429) o devuelven errores transitorios (503/504) bajo
 // carga. Estos SÍ conviene reintentar; el resto (4xx de validación) no.

@@ -21,7 +21,7 @@ Referencia para **QA de permisos** y soporte: qué módulos y permisos existen, 
 | Pieza | Dónde | Detalle |
 |-------|-------|---------|
 | Definición del rol | `public.roles` (Supabase) | Columnas: `name`, `modules text[]`, `permissions text[]`, `filter_by_floors bool`, `bypass_location_check bool`, `status` (`Activo`/`Inactivo`, soft-delete). RLS ON **sin policies** → solo `service_role` lee/escribe. |
-| CRUD del rol | `api/roles.ts` (`requireAuth`) | Mantiene el "shape SP" para no tocar el front: devuelve `access` como string unido por `/`, `permissions` como array, `spItemId` = uuid. Cada mutación llama `invalidateRoleCache()`. |
+| CRUD del rol | `api/roles.ts` (`requireAuth` + permiso `abm_roles`; leer también con `abm_usuarios`) | Mantiene el "shape SP" para no tocar el front: devuelve `access` como string unido por `/`, `permissions` como array, `spItemId` = uuid. Cada mutación llama `invalidateRoleCache()`. |
 | Cache de roles | `api/role-cache.ts` | In-memory, TTL 5 min. `null` = fallo (sirve stale, no cachea) vs `[]` = sin roles (modo seguro). |
 | Usuario → rol | `api/auth.ts` (login) | **Los usuarios siguen en SharePoint `00.Usuarios`.** El join es por NOMBRE: `Perfil_U ↔ roles.name` (case-insensitive, `getRoleByName`). |
 | Hidratación de la sesión | `api/auth.ts:134-151` | Login copia al `User` (y al JWT): `permissions`, `modules`, `filterByFloors`, `bypassLocationCheck`, `roleName`. |
@@ -80,18 +80,62 @@ sin Operativa que llega por Limpieza o por Cirugías (el Camillero) abre esa sol
 Catálogo cerrado en `types.ts:354-381` (`PERMISSIONS`). Cada permiso gatea UI (`can()`) y/o el envío de
 una notificación. Agrupados como en el ABM (`RoleManagementView.tsx:47-106`).
 
+### 3.0. Dónde se verifica un permiso en el servidor (`api/authz.ts`, 15/12/2026)
+
+`can()` en la UI solo decide qué botones se ven. Lo que vale es el servidor: `api/authz.ts` resuelve el rol
+del usuario **del token** (→ `Perfil_U` en `00.Usuarios` → `public.roles`) y decide. Tres resultados:
+
+| Resultado | Cuándo | Operativa (traslados) | ABM (usuarios / roles) |
+|-----------|--------|-----------------------|------------------------|
+| `ok` | Usuario y rol resueltos | Decide por `permissions` | Decide por `permissions` |
+| `sin_rol` | El `Perfil_U` no matchea ningún rol **Activo** (rol eliminado, renombrado, mal tipeado) | **403** | **403** |
+| `fallo` | No se pudo consultar SharePoint / Supabase | Deja pasar y lo loguea (un hipo no frena al hospital) | **503** (modo estricto) |
+
+En `PATCH /api/tickets` la acción se clasifica con el **estado guardado** del traslado y el estado pedido
+(`clasificarCambio`), nunca con flags del body; cada tipo de cambio tiene su permiso, su estado de partida y
+su lista de columnas escribibles. Autoría (`created_by*`) y horas (`created_at`, `completed_at`) las pone el
+servidor. `pre-ticket-authz.ts` y `cirugia-authz.ts` delegan en el mismo seam (un usuario sin rol activo ya
+no pasa). Self-check: `npx tsx scripts/check-api-permisos.mts`.
+
+**Regla para un chequeo nuevo:** el servidor pide EXACTAMENTE lo que ya pide la pantalla para mostrar el
+botón (mismo permiso, misma alternativa). Es una segunda capa, no una regla distinta.
+
+| Endpoint / acción | Qué exige el servidor (igual que la UI) |
+|-------------------|------------------------------------------|
+| `POST /api/limpiezas` (marcar limpia, y la constancia de "Habitación lista") | `confirmar_limpieza`; al marcar, además el sector si el rol filtra por pisos |
+| `PATCH /api/limpiezas` motivo `ANULADA` ("Deshacer") | `confirmar_limpieza` o `limpieza_revertir` |
+| `PATCH /api/limpiezas` motivo `CONSOLIDADO` | `consolidar_limpieza` |
+| `PATCH /api/limpiezas` motivos `TICKET` / `GAMMA` | Ninguno: son cierres automáticos que dispara el dispositivo de cualquier rol |
+| `POST` / `PATCH FINALIZAR` de `/api/limpiezas-rutina` | `limpieza_rutina` |
+| `PATCH /api/dietas` entregar / pendiente / anular | Módulo `Gestion Comandas` o algún permiso de carga (`cargar_dieta`, `cargar_comanda_*`) |
+| `PATCH /api/dietas` reubicar (automático al recibir / consolidar un traslado) | Lo anterior, o `confirmar_recepcion`, o `consolidar` |
+| `GET /api/bed-enrich` | El código tiene que ser de un internado (`api/internados.ts`: `enrich_camas` + mapa de Gamma); si no se puede verificar, pasa |
+| `POST /api/cirugia` ("Listo para cirugía") | Además del permiso: tipo de internación y evento salen de `enrich_camas`, no del body |
+
+**Cuentas dadas de baja:** `requireAuth` rechaza con 401 el token de una cuenta inactiva, inexistente o de otra
+aplicación (`api/cuenta-activa.ts`; efecto en ≤ 5 min). El token sigue durando ~10 años (requerimiento del
+hospital) y, si SharePoint no responde, no se rechaza a nadie. El login exige `Aplicacion_U = 'Traslados'`.
+
+**Autoría:** `usuario` / `userId` / `userName` de eventos, limpiezas, comandas y cirugías salen del token
+(`fijarActor`, `api/authz.ts`). `operador` (persona identificada en una cuenta compartida) sigue viniendo del
+cliente: es autodeclarado.
+
+**Sin verificar en servidor todavía:** el sector de las acciones de cirugía cuando PROGAL movió al paciente
+(`areaActual` lo manda el cliente; hace falta una fuente del sector actual que no dependa del dispositivo),
+`cirugia-marcas` `CERRAR`, y el alcance de las lecturas (todo el hospital para cualquier cuenta logueada).
+
 ### 3.1. Operativa (traslados + limpiezas)
 
 | Permiso | Qué habilita | Dónde se gatea |
 |---------|--------------|----------------|
-| `crear_ticket` | Botón "Nueva Solicitud" → crear traslado | UI (`RequestsView` / `NewRequestModal`) |
-| `editar_ticket` | Botón "Editar" (solo si la azafata NO intervino) | UI (`EditRequestModal`) |
-| `cancelar_ticket` | Botón "Cancelar" (exige motivo). También cancela una **urgencia** quien tenga `cancelar_pre_ticket` | UI + `handleRejectTicket` (gatea por **permiso**, no por rol fijo) |
+| `crear_ticket` | Botón "Nueva Solicitud" → crear traslado | UI (`RequestsView` / `NewRequestModal`) + servidor (`POST /api/tickets`) |
+| `editar_ticket` | Botón "Editar" (solo si la azafata NO intervino) | UI (`EditRequestModal`) + servidor (`PATCH /api/tickets`: permiso, sin intervención de azafata, no urgencia) |
+| `cancelar_ticket` | Botón "Cancelar" (exige motivo). También cancela una **urgencia** quien tenga `cancelar_pre_ticket` | UI + servidor (`PATCH /api/tickets`; gatea por **permiso**, no por rol fijo) |
 | `asignar_cama` | **LEGACY** — `handleAssignBedAction` es no-op (la cama se asigna al crear) | — |
-| `confirmar_limpieza` | Botón "Habitación Lista" (azafata destino) **y** botón "Marcar limpia / Deshacer" en el Mapa | UI + **enforcement de piso server-side** (`api/tickets.ts`, extremo `dest`) |
-| `iniciar_traslado` | Botón "Iniciar Traslado" (azafata origen) | UI + enforcement de piso (`api/tickets.ts`, extremo `origin`) |
-| `confirmar_recepcion` | Botón "Recepción OK" (azafata destino) | UI + enforcement de piso (`api/tickets.ts`, extremo `dest`) |
-| `consolidar` | Botón "Consolidar PROGAL" (Admisión/Admin). En una **urgencia** el botón es "Vincular y consolidar" (hay que elegir un paciente real) | UI + **gate server-side** para urgencias (`api/tickets.ts`, 422 sin `codigo_paciente`) |
+| `confirmar_limpieza` | Botón "Habitación Lista" (azafata destino) **y** botón "Marcar limpia / Deshacer" en el Mapa | UI + servidor: **permiso y piso** (`api/tickets.ts`, extremo `dest`). "Marcar limpia" del Mapa (`api/limpiezas.ts`) sigue solo en UI |
+| `iniciar_traslado` | Botón "Iniciar Traslado" (azafata origen) | UI + servidor: permiso y piso (`api/tickets.ts`, extremo `origin`) |
+| `confirmar_recepcion` | Botón "Recepción OK" (azafata destino) | UI + servidor: permiso y piso (`api/tickets.ts`, extremo `dest`) |
+| `consolidar` | Botón "Consolidar PROGAL" (Admisión/Admin). En una **urgencia** el botón es "Vincular y consolidar" (hay que elegir un paciente real) | UI + servidor (`PATCH /api/tickets`: permiso, solo desde "Por Consolidar"; urgencia → 422 sin `codigo_paciente`) |
 | `consolidar_limpieza` | Botón "Consolidado PROGAL" en la vista de supervisión de limpieza | UI (`CleaningManagementView`) |
 
 > **Trampa de QA (ABM):** `consolidar_limpieza` se renderiza en el grupo **Operativa**, no en
@@ -105,7 +149,7 @@ una notificación. Agrupados como en el ABM (`RoleManagementView.tsx:47-106`).
 |---------|--------------|----------------|
 | `crear_pre_ticket` | Botón "Pre-ticket" → crear un pre-ticket **o una urgencia / ingreso directo** (checkbox del modal). Quien lo tiene **no se recorta por estado aunque filtre por pisos** y **ve siempre lo que creó** (incluidas sus urgencias) | UI + server (`authzPreTicket` en `POST /api/tickets` de un pre-ticket **y de una urgencia**) |
 | `completar_pre_ticket` | "Configurar destino" de un pre-ticket (Admisión) | UI + server (`PATCH` que convierte una `Presolicitud`) |
-| `cancelar_pre_ticket` | Cancelar un pre-ticket en `Presolicitud` **y una urgencia** | UI (+ server para `Presolicitud`) |
+| `cancelar_pre_ticket` | Cancelar un pre-ticket en `Presolicitud` **y una urgencia** | UI + servidor (`PATCH /api/tickets`, según el estado guardado) |
 
 ### 3.2. Mapa de Camas — comandas
 
@@ -157,8 +201,8 @@ camillero no lo marca, Quirófano no puede marcar "En cirugía": quien conserve 
 
 | Permiso | Qué habilita | Dónde se gatea |
 |---------|--------------|----------------|
-| `abm_usuarios` | ABM de Usuarios (`UserManagementView`) | UI |
-| `abm_roles` | ABM de Roles (`RoleManagementView`) | UI |
+| `abm_usuarios` | ABM de Usuarios (`UserManagementView`) | UI + servidor (`api/users.ts`, todos los métodos; también habilita leer el catálogo de roles) |
+| `abm_roles` | ABM de Roles (`RoleManagementView`) | UI + servidor (`api/roles.ts`: leer, crear, editar, eliminar) |
 
 ### 3.5. Notificaciones (grupo cross-module — siempre visible en el ABM)
 
@@ -274,7 +318,11 @@ regenera la sub si el VAPID no matchea.
 ### 5.1. Enforcement de piso en el servidor (traslados)
 
 `api/tickets.ts` (PATCH) revalida la acción de azafata contra las áreas del usuario (no confía en la UI).
-Mapeo estado-que-se-escribe → extremo requerido (`HOSTESS_ACTION_ENDPOINT`, `tickets.ts:199-203`):
+Desde el 15/12/2026 el control corre para **toda** acción de azafata, la mande como la mande el cliente
+(antes dependía de que el body trajera `intervenedByHostess: 'SI'`; omitirlo lo salteaba). Se usa el sector
+**guardado** en el traslado; el del body solo completa uno que falta, y un sector guardado no se pisa salvo
+que en ese mismo cambio se elija otro destino. `intervino_azafata = 'SI'` lo marca el servidor.
+Mapeo transición → extremo requerido (`clasificarCambio`):
 
 | Acción (status destino) | Extremo requerido |
 |-------------------------|-------------------|
@@ -283,7 +331,8 @@ Mapeo estado-que-se-escribe → extremo requerido (`HOSTESS_ACTION_ENDPOINT`, `t
 | `Por Consolidar` (confirmar recepción) | **destino** |
 
 Si el rol tiene `filter_by_floors`, no es full access, y el área requerida no está en `assigned_areas`
-→ **HTTP 403** "No autorizado: el traslado no pertenece a tus pisos asignados." (`tickets.ts:213-215`).
+→ **HTTP 403** "No autorizado: el traslado no pertenece a tus pisos asignados.". A un usuario que filtra
+por pisos y **no tiene sectores cargados** no se lo recorta: la app se los hace elegir al entrar y el servidor no los conoce.
 Admin/Admisión quedan exentos (no filtran).
 
 **Regla HRA** (`effectiveAreaNames`, `push-utils.ts:109`): si el extremo requerido es HRA
@@ -383,5 +432,5 @@ Todo lo demás (qué módulos ve, qué botones, qué push recibe) es **100 % dat
 - Roles (CRUD + cache): `api/roles.ts`, `api/role-cache.ts`, `api/me.ts`.
 - Auth + hidratación: `api/auth.ts`, `api/jwt.ts` (⚠️ el header dice "8h" pero `EXPIRY_DEFAULT='3650d'` ≈ 10 años — manda el código).
 - Push traslados: `supabase/functions/notify-push/index.ts`. Push dieta/ayuno/limpieza: `api/push-utils.ts`.
-- Enforcement de piso: `api/tickets.ts` (PATCH, `HOSTESS_ACTION_ENDPOINT`, `effectiveAreaNames`).
+- Permisos y piso en el servidor: `api/authz.ts`, `api/tickets.ts` (PATCH, `clasificarCambio`, `effectiveAreaNames`).
 - Ubicación: `api/validate-location.ts`. ABM: `views/RoleManagementView.tsx`, `views/UserManagementView.tsx`.

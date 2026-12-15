@@ -11,13 +11,15 @@ import { build } from 'esbuild';
 
 const tmp = mkdtempSync(join(tmpdir(), 'cirugia-api-check-'));
 const g = globalThis as any;
+process.env.GAMMA_VM_URL ??= 'http://gamma.invalid'; // gamma-client la exige al importarse; acá no se usa la red
 
 writeFileSync(join(tmp, 'jwt-stub.mjs'), 'export const requireAuth = (h) => h;');
 writeFileSync(join(tmp, 'role-cache-stub.mjs'), `
 export async function getRoleByName() { return { permissions: globalThis.__perms ?? [], filterByFloors: !!globalThis.__floors }; }
+export async function getRolesCached() { return [{ name: 'Rol' }]; } export function invalidateRoleCache() {}
 `);
 writeFileSync(join(tmp, 'user-cache-stub.mjs'), `
-export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: globalThis.__floors ?? [] }; }
+export async function getUserAreasById() { return { perfil: 'Rol', assignedAreas: globalThis.__floors ?? [] }; } export function invalidateUserCache() {}
 `);
 writeFileSync(join(tmp, 'supabase-admin-stub.mjs'), `
 export function getSupabaseAdmin() {
