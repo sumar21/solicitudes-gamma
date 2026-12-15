@@ -4,6 +4,7 @@
 //   npx tsx --env-file=.env scripts/cifrar-claves.mts --todas --aplicar  → todas
 //   npx tsx --env-file=.env scripts/cifrar-claves.mts --respaldar        → solo el respaldo
 //   npx tsx --env-file=.env scripts/cifrar-claves.mts --restaurar [--id 121] --aplicar → VUELVE ATRÁS
+//   npx tsx --env-file=.env scripts/cifrar-claves.mts --ver --id 121     → muestra UNA clave del respaldo en la terminal
 //
 // RESPALDO: antes de escribir guarda las claves en .rollback-claves/ (ignorado por git), cifradas con JWT_SECRET del
 // .env: sin ese mismo secreto no se pueden recuperar. Borrarlo cuando el cambio esté asentado.
@@ -67,6 +68,16 @@ if (restaurar) {
     repuestas++;
   }
   console.log(`${aplicar ? 'Repuestas' : 'Simulacro, se repondrían'}: ${repuestas} · ya estaban sin cifrar: ${sinCambios} · cambiadas después (no se tocan): ${ajenas}`);
+  process.exit(0);
+}
+
+if (args.includes('--ver')) {
+  if (!/^\d+$/.test(id)) { console.error('Falta --id <n>.'); process.exit(1); }
+  const original = todosLosRespaldos()[id];
+  if (!original) { console.log(`La cuenta ${id} no está en el respaldo.`); process.exit(1); }
+  const actual = await clave(id);
+  const vigente = actual === original || verificarPassword(actual, original);
+  console.log(`Cuenta ${id}: ${original}${vigente ? '' : '   (ya NO es la vigente: la cambiaron después)'}`);
   process.exit(0);
 }
 
