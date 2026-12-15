@@ -7,7 +7,7 @@
  * Returns: { user, token }  — token JWT con 8h de vida
  */
 
-import { graphFetch } from './graph.js';
+import { graphFetch, conTecho } from './graph.js';
 import { verificarPassword, hashActivo, esHash, hashPassword } from './password.js';
 import { signToken }  from './jwt.js';
 import { checkRateLimit, recordFailure, resetRateLimit, buildAuthKey } from './rate-limit.js';
@@ -129,13 +129,14 @@ export default async function handler(req: any, res: any) {
       await recordFailure(rateKey);
       return res.status(401).json({ error: 'Contraseña incorrecta' });
     }
-    // Con PASSWORD_HASH=1, una clave que todavía está en texto plano se convierte a hash en este login.
-    // Best-effort: si falla la escritura, el login sigue (se reintenta en el próximo).
+    // Con PASSWORD_HASH=1, una clave que todavía está en texto plano se cifra en este login. Se espera (Vercel congela
+    // la función al responder), pero con techo y sin cortar el login si falla: se reintenta en el próximo.
     if (hashActivo() && !esHash(guardada)) {
-      graphFetch(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${spId}/fields`,
-        { method: 'PATCH', body: JSON.stringify({ Password_Usr: hashPassword(String(password)) }) })
-        .then(r => { if (!r.ok) console.error('[api/auth] no se pudo convertir la clave a hash:', r.status); })
-        .catch(e => console.error('[api/auth] no se pudo convertir la clave a hash:', e?.message ?? e));
+      try {
+        const r = await conTecho(graphFetch(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${spId}/fields`,
+          { method: 'PATCH', body: JSON.stringify({ Password_Usr: hashPassword(String(password)) }) }), 4_000);
+        if (!r.ok) console.error('[api/auth] no se pudo cifrar la clave:', r.status);
+      } catch (e: any) { console.error('[api/auth] no se pudo cifrar la clave:', e?.message ?? e); }
     }
 
     // Login exitoso → reset del contador
