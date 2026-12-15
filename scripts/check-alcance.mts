@@ -98,7 +98,7 @@ function hospital(k: number) {
     if (rnd() < .2) R.push({ id: `R${i}`, entorno: 'TESTING', estado: 'INICIADA', paciente_codigo: o.code, paciente_nombre: o.nombre, cama_label: o.label, area: o.area, fecha_inicio: iso });
   });
   g.__db = { traslados: T, cirugia_traslados: C, comandas: M, cirugia_marcas: K, limpiezas_rutina: R, cirugia_eventos: [], traslado_eventos: T.map(t => ({ id: 1, traslado_id: t.id_univoco, entorno: 'TESTING', tipo: `Paciente vinculado: ${t.paciente}`, created_at: iso })),
-    ayuno_cambios: M.map(m => ({ ...m, habitacion: m.cama_label, fecha_cambio: iso })), dieta_cambios: M.map(m => ({ ...m, habitacion: m.cama_label, fecha_cambio: iso })), limpiezas: M.map(m => ({ ...m, status: 'Inactivo', azafata_nombre: 'A' })), enrich_camas: oc.map(o => ({ entorno: 'TESTING', status: 'Activo', patient_code: o.code })) };
+    ayuno_cambios: M.map(m => ({ ...m, habitacion: m.cama_label, fecha_cambio: iso })), dieta_cambios: M.map(m => ({ ...m, habitacion: m.cama_label, fecha_cambio: iso })), limpiezas: M.map(m => ({ ...m, status: 'Inactivo', azafata_nombre: 'A' })), enrich_camas: oc.map(o => ({ entorno: 'TESTING', status: 'Activo', patient_code: o.code, cama: o.label })) };
   return { camas, T, C };
 }
 
@@ -170,7 +170,9 @@ assert(todos === T.length && suyos.length < todos && !JSON.stringify(suyos).incl
 for (const e of ['ayuno-cambios', 'dieta-cambios']) assert((await pedir(e, az)).body.cambios.every((c: any) => c.area === P(5)), `${e}: solo su piso`);
 assert((await pedir('limpiezas', az, { history: '1' })).body.cleanings.every((c: any) => c.area === P(5)));
 assert.equal((await pedir('bed-enrich', az, { patientCode: ajena.code })).code, 403, 'detalle de un paciente de otro piso → 403');
+g.__gammaN = 0;
 assert.equal((await pedir('bed-enrich', az, { patientCode: mia.code })).code, 200, 'detalle de un paciente propio → ok');
+assert.equal(g.__gammaN, 0, 'y sin consultar a PROGAL para validarlo');
 assert.equal((await pedir('bed-enrich', adm, { patientCode: ajena.code })).code, 200, 'sin límite de piso → ok');
 assert.equal((await pedir('bed-enrich', { areas: [], fbf: true }, { patientCode: ajena.code })).code, 200, 'sin sectores en el ABM → como hasta ahora');
 // Recién movido por PROGAL a su piso, con el mapa todavía en cache: se relee y pasa.
