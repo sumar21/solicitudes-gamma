@@ -23,8 +23,11 @@ interface TicketEvent {
 }
 
 interface PatientJourneyProps {
-  /** Todos los tickets del paciente (activos + históricos). */
+  /** Todos los tickets del paciente (activos + históricos). Puede venir vacío: un paciente con cirugías y sin traslados. */
   patientTickets: Ticket[];
+  /** Nombre y código del paciente: sólo hacen falta cuando `patientTickets` está vacío (cirugía sin traslado). */
+  patientName?: string;
+  patientCode?: string;
   isOpen: boolean;
   onClose: () => void;
   workflowLabels: Record<WorkflowType, string>;
@@ -183,13 +186,12 @@ const CirugiaJourney: React.FC<{ patientCode?: string; isOpen: boolean }> = ({ p
 };
 
 export const PatientJourney: React.FC<PatientJourneyProps> = ({
-  patientTickets, isOpen, onClose, workflowLabels, ubicacionProgal,
+  patientTickets, isOpen, onClose, workflowLabels, ubicacionProgal, patientName, patientCode,
 }) => {
   const [eventsByTicket, setEventsByTicket] = useState<Map<string, TicketEvent[]>>(new Map());
   const [loading, setLoading] = useState(false);
   // Solapa del journey: traslados (default) o cirugías del paciente.
   const [journeyTab, setJourneyTab] = useState<'traslados' | 'cirugias'>('traslados');
-  useEffect(() => { if (isOpen) setJourneyTab('traslados'); }, [isOpen]);
 
   // Episodios ordenados cronológicamente (más antiguo primero) — así se lee como historia.
   const episodes = useMemo(
@@ -197,7 +199,10 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
     [patientTickets],
   );
 
-  const patient = episodes[0];
+  // Al abrir: si el paciente no tiene traslados (sólo cirugías) arranca en la solapa de Cirugías.
+  useEffect(() => { if (isOpen) setJourneyTab(episodes.length > 0 ? 'traslados' : 'cirugias'); }, [isOpen]);
+
+  const patient: Ticket | undefined = episodes[0];
 
   useEffect(() => {
     if (!isOpen || episodes.length === 0) { setEventsByTicket(new Map()); return; }
@@ -225,7 +230,7 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
 
   // ── Resumen del paciente ────────────────────────────────────────────────────
   const summary = useMemo(() => {
-    const code = episodes.find(t => t.patientCode)?.patientCode;
+    const code = episodes.find(t => t.patientCode)?.patientCode ?? patientCode;
     const financier = episodes.find(t => t.financier)?.financier;
     const completed = episodes.filter(t => t.status === TicketStatus.COMPLETED).length;
     const cancelled = episodes.filter(t => t.status === TicketStatus.REJECTED).length;
@@ -271,9 +276,12 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
       }
     }
     return { code, financier, completed, cancelled, active, firstDate, lastDate, currentLocation, currentTone, locationLabel, locationHint };
-  }, [episodes, ubicacionProgal]);
+  }, [episodes, ubicacionProgal, patientCode]);
 
-  if (!patient) return null;
+  // Sin traslados y sin datos del paciente no hay nada que mostrar. Con nombre/código (cirugía sin
+  // traslado) el modal abre igual, en la solapa de Cirugías: antes devolvía null y el botón "no hacía nada".
+  if (!patient && !patientName && !patientCode) return null;
+  const nombre = patient?.patientName ?? patientName ?? 'Paciente';
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
@@ -288,18 +296,20 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
                   <Badge variant="outline" className="text-[9px] font-semibold uppercase tracking-wider px-2 py-0 border-slate-200 flex items-center gap-1">
                     <History className="w-3 h-3" /> Historia de Traslados
                   </Badge>
-                  <span className="text-[10px] font-medium text-slate-300 uppercase tracking-widest">Sede {patient.sede}</span>
+                  {patient && <span className="text-[10px] font-medium text-slate-300 uppercase tracking-widest">Sede {patient.sede}</span>}
                 </div>
                 <DialogTitle className="text-lg md:text-2xl font-bold text-slate-900 tracking-tight truncate">
-                  {patient.patientName}
+                  {nombre}
                 </DialogTitle>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 md:gap-x-4 text-[10px] md:text-[11px] text-slate-400 font-medium">
                   {summary.code && <span className="flex items-center gap-1"><Hash className="w-3 h-3 shrink-0" /> {summary.code}</span>}
                   {summary.financier && <span className="flex items-center gap-1"><User className="w-3 h-3 shrink-0" /> {summary.financier}</span>}
-                  <span className="flex items-center gap-1">
-                    <Calendar className="w-3 h-3 shrink-0" />
-                    {formatDateReadable(summary.firstDate)} – {formatDateReadable(summary.lastDate)}
-                  </span>
+                  {patient && (
+                    <span className="flex items-center gap-1">
+                      <Calendar className="w-3 h-3 shrink-0" />
+                      {formatDateReadable(summary.firstDate)} – {formatDateReadable(summary.lastDate)}
+                    </span>
+                  )}
                 </div>
               </div>
               <button onClick={onClose} className="h-9 w-9 md:h-10 md:w-10 bg-slate-50 hover:bg-slate-100 text-slate-400 rounded-xl transition-colors border border-slate-100 flex items-center justify-center shrink-0">
@@ -348,7 +358,14 @@ export const PatientJourney: React.FC<PatientJourneyProps> = ({
               ))}
             </div>
 
-            {journeyTab === 'traslados' && (<>
+            {journeyTab === 'traslados' && !patient && (
+              <div className="rounded-xl border border-slate-100 bg-slate-50 px-4 py-8 text-center">
+                <p className="text-sm font-semibold text-slate-600">Sin traslados registrados</p>
+                <p className="mt-1 text-xs text-slate-400">Este paciente no tiene traslados en MediFlow. Sus cirugías están en la otra solapa.</p>
+              </div>
+            )}
+
+            {journeyTab === 'traslados' && patient && (<>
             {/* CAMINO DE CAMAS */}
             <section>
               <h4 className="text-[10px] uppercase font-bold text-emerald-950 tracking-[0.2em] mb-3 flex items-center gap-2">
