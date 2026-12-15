@@ -139,6 +139,11 @@ PROGAL caído, no recorta.
 | Histórico de cirugías | Se recorta | — |
 | Consultas por paciente (`bed-enrich`, trayectoria, eventos, observaciones) | Solo si está internado en sus sectores o tuvo un traslado que pasa por ellos | — |
 
+**Lectura directa de Supabase:** el pase del navegador (`authenticated`) solo lee `id`, `entorno` y `updated_at` de las
+tablas publicadas en Realtime, y nada de las demás (migración `20261216120000`). Alcanza porque la app usa el evento
+como aviso y pide los datos a `/api`. Una tabla nueva en Realtime necesita SELECT sobre su **clave primaria** y
+`entorno`; sin eso el evento llega con error 401.
+
 Las camas y pacientes de un traslado o cirugía que toca sus sectores viajan completos aunque la otra punta sea de
 otro piso. Si se agrega a la pantalla un dato que dependa de camas de otros pisos, correr
 `npx tsx scripts/check-alcance.mts` (compara la pantalla con datos completos y recortados).
