@@ -129,11 +129,17 @@ export async function camasParaAlcance(alc: Alcance, camas: Record<string, any>[
 export async function pacienteEnAlcance(alc: Alcance, patientCode: unknown): Promise<boolean> {
   const code = String(patientCode ?? '').trim();
   if (!alc.areas || !code) return true;
-  const { data, error } = await getSupabaseAdmin().from('traslados')
-    .select('cama_origen, cama_destino, cama_origen_area, cama_destino_area, created_by_id')
-    .eq('entorno', ENTORNO).eq('codigo_paciente', code).order('created_at', { ascending: false }).limit(100);
-  if (error) return true;
-  if ((data ?? []).some((t: any) => trasladoEnAlcance(alc, t))) return true;
+  const supa = getSupabaseAdmin();
+  const [tr, en] = await Promise.all([
+    supa.from('traslados').select('cama_origen, cama_destino, cama_origen_area, cama_destino_area, created_by_id')
+      .eq('entorno', ENTORNO).eq('codigo_paciente', code).order('created_at', { ascending: false }).limit(100),
+    // Cama donde lo vio el cron (cada 15 min): resuelve casi todos los casos sin esperar a PROGAL, que es lento.
+    supa.from('enrich_camas').select('cama:payload->>cama').eq('entorno', ENTORNO).eq('patient_code', code).eq('status', 'Activo').limit(5),
+  ]);
+  if (tr.error) return true;
+  if ((tr.data ?? []).some((t: any) => trasladoEnAlcance(alc, t))) return true;
+  if ((en.data ?? []).some((e: any) => alc.areas!.has(areaDeCama(e.cama) ?? ''))) return true;
+  // No está (o lo movieron hace minutos): se confirma con el mapa en vivo.
   // Import diferido: gamma-client exige GAMMA_VM_URL al cargarse, y los endpoints que solo leen Supabase no la usan.
   const { sectoresDelPaciente } = await import('./internados.js');
   const sectores = await sectoresDelPaciente(code, s => s.some(a => alc.areas!.has(a)));
