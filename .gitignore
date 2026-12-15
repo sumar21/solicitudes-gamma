@@ -25,3 +25,6 @@ testsprite_tests/
 
 # Graphify: grafo + caches (output de la herramienta, se regenera). No commitear.
 graphify-out/
+
+# Respaldo de claves previo a cifrarlas (scripts/cifrar-claves.mts). NUNCA commitear ni compartir.
+.rollback-claves/
