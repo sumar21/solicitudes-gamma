@@ -14,6 +14,7 @@
  * reintento en vez de un "sin registros" falso (convenciones §4.6).
  */
 import { requireAuth } from './jwt.js';
+import { alcanceDe, exigirModulo, enAlcance, pacienteEnAlcance } from './alcance.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 
 const ENTORNO = (process.env.ENTORNO ?? 'TESTING').trim();
@@ -43,6 +44,14 @@ async function handler(req: any, res: any) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
   try {
+    // Alcance (api/alcance.ts): el panel es de Gestión de Comandas; por paciente, solo los de sus sectores.
+    const alc = await alcanceDe(req);
+    const pac = String(req.query?.paciente ?? '');
+    if (pac) { if (!(await pacienteEnAlcance(alc, pac))) return res.status(200).json({ cambios: [] }); }
+    else {
+      const sinModulo = exigirModulo(alc, 'Gestion Comandas');
+      if (sinModulo) return res.status(sinModulo.status).json({ error: sinModulo.error });
+    }
     const supa = getSupabaseAdmin();
     let q = supa.from('ayuno_cambios')
       .select('id, paciente_codigo, paciente_nombre, area, habitacion, event_key, resumen_prev, resumen_new, fecha_cambio')
@@ -56,7 +65,7 @@ async function handler(req: any, res: any) {
       console.error('[ayuno-cambios] GET failed:', error.message);
       return res.status(500).json({ error: 'No se pudieron leer los cambios de ayuno' });
     }
-    return res.status(200).json({ cambios: (data ?? []).map(rowToCambio) });
+    return res.status(200).json({ cambios: (data ?? []).filter((r: any) => pac || enAlcance(alc, r.area)).map(rowToCambio) });
   } catch (err: any) {
     console.error('[ayuno-cambios] GET error:', err?.message ?? err);
     return res.status(500).json({ error: 'No se pudieron leer los cambios de ayuno' });

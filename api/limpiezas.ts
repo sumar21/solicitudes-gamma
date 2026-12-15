@@ -20,6 +20,7 @@
  * El push "Habitación Limpia" (ROOM_CLEANED) sigue saliendo por push-utils (que ya lee subs de Supabase).
  */
 import { requireAuth } from './jwt.js';
+import { alcanceDe, exigirModulo, enAlcance } from './alcance.js';
 import { fijarActor, resolverRol, decidirPermiso, exigirPermiso } from './authz.js';
 import { sendPushToSubscribers } from './push-utils.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
@@ -46,6 +47,9 @@ async function handler(req: any, res: any) {
   // ── GET — histórico (cerradas) ────────────────────────────────────────────
   if (req.method === 'GET' && String(req.query?.history ?? '') === '1') {
     try {
+      const alc = await alcanceDe(req);
+      const sinModulo = exigirModulo(alc, 'Gestion Limpieza', 'Operativa');
+      if (sinModulo) return res.status(sinModulo.status).json({ error: sinModulo.error });
       const isDate = (s: unknown) => /^\d{4}-\d{2}-\d{2}$/.test(String(s ?? ''));
       const from = isDate(req.query?.from) ? String(req.query.from) : '';
       const to   = isDate(req.query?.to)   ? String(req.query.to)   : '';
@@ -54,7 +58,7 @@ async function handler(req: any, res: any) {
       if (to)   q = q.lte('fecha_cierre', `${to}T23:59:59Z`);
       const { data, error } = await q;
       if (error) { console.error('[limpiezas] history GET failed:', error.message); return res.status(200).json({ cleanings: [] }); }
-      const cleanings = (data ?? []).map((r: any) => ({
+      const cleanings = (data ?? []).filter((r: any) => enAlcance(alc, r.area)).map((r: any) => ({
         spItemId: String(r.id),
         bedLabel: String(r.cama_label ?? ''),
         area:     String(r.area ?? ''),

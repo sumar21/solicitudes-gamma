@@ -121,8 +121,27 @@ hospital) y, si SharePoint no responde, no se rechaza a nadie. El login exige `A
 cliente: es autodeclarado.
 
 **Sin verificar en servidor todavía:** el sector de las acciones de cirugía cuando PROGAL movió al paciente
-(`areaActual` lo manda el cliente; hace falta una fuente del sector actual que no dependa del dispositivo),
-`cirugia-marcas` `CERRAR`, y el alcance de las lecturas (todo el hospital para cualquier cuenta logueada).
+(`areaActual` lo manda el cliente; hace falta una fuente del sector actual que no dependa del dispositivo)
+y `cirugia-marcas` `CERRAR`.
+
+#### Lecturas (`api/alcance.ts`)
+
+El servidor aplica el mismo tope que la pantalla. Limitado por piso = rol con `filter_by_floors` y entre 1 y 8
+sectores cargados en el ABM. **Falla abierto**: sin rol, sin sectores cargados, con un sector desconocido o con
+PROGAL caído, no recorta.
+
+| Lectura | Otro piso | Otro módulo |
+|---------|-----------|-------------|
+| Listas vivas (mapa, traslados, comandas, cirugías, marcas, rutinas) | La fila viaja **sin identificar** al paciente (queda el código): la app la usa para calcular camas tomadas, habitación compartida y lo que sigue al paciente | — |
+| Histórico y búsqueda de traslados | Se recorta | 403 sin `Home` / `Historial` / `Operativa` |
+| Histórico de comandas, cambios de dieta y de ayuno | Se recorta | 403 sin `Gestion Comandas` |
+| Histórico de limpiezas y reporte de rutina | Se recorta | 403 sin `Gestion Limpieza` / `Operativa` |
+| Histórico de cirugías | Se recorta | — |
+| Consultas por paciente (`bed-enrich`, trayectoria, eventos, observaciones) | Solo si está internado en sus sectores o tuvo un traslado que pasa por ellos | — |
+
+Las camas y pacientes de un traslado o cirugía que toca sus sectores viajan completos aunque la otra punta sea de
+otro piso. Si se agrega a la pantalla un dato que dependa de camas de otros pisos, correr
+`npx tsx scripts/check-alcance.mts` (compara la pantalla con datos completos y recortados).
 
 ### 3.1. Operativa (traslados + limpiezas)
 

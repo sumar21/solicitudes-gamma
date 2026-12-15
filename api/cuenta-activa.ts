@@ -13,6 +13,7 @@
  * confirma leyendo su fila, así un alta nueva no espera a que se renueve la lista.
  */
 import { graphFetch, conTecho } from './graph.js';
+import { decodeFloors } from './pisos.js';
 
 const SITE_ID = process.env.SHAREPOINT_SITE_ID ?? '';
 const LIST_ID = 'e623ad06-ff62-441f-b67d-666224af5805'; // 00.Usuarios
@@ -21,7 +22,12 @@ const TTL_RECHAZO_MS = 60_000;
 const REINTENTO_FALLO_MS = 30_000;
 const TIMEOUT_MS = 4_000;
 
-let activas: { ids: Set<string>; exp: number } | null = null;
+export interface CuentaActiva { perfil: string; areas: string[] }
+const aCuenta = (f: Record<string, unknown> | undefined): CuentaActiva =>
+  ({ perfil: String(f?.Perfil_U ?? ''), areas: decodeFloors(String(f?.PisosAzafata_u ?? '')) });
+const CAMPOS = 'fields($select=Aplicacion_U,Status_U,Perfil_U,PisosAzafata_u)';
+
+let activas: { ids: Map<string, CuentaActiva>; exp: number } | null = null;
 let enVuelo: Promise<void> | null = null;
 let falloHasta = 0;
 const rechazadas = new Map<string, number>(); // id → hasta cuándo vale el rechazo sin volver a consultar
@@ -40,10 +46,10 @@ function leer(path: string): Promise<{ ok: boolean; status: number; json: any }>
 async function refrescar(): Promise<void> {
   try {
     const filtro = encodeURIComponent("fields/Aplicacion_U eq 'Traslados' and fields/Status_U eq 'Activo'");
-    const r = await leer(`/sites/${SITE_ID}/lists/${LIST_ID}/items?$expand=fields($select=Aplicacion_U,Status_U)&$top=999&$filter=${filtro}`);
+    const r = await leer(`/sites/${SITE_ID}/lists/${LIST_ID}/items?$expand=${CAMPOS}&$top=999&$filter=${filtro}`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const data = r.json as { value?: { id: string; fields?: Record<string, unknown> }[] };
-    const ids = new Set((data.value ?? []).filter(x => esActiva(x.fields)).map(x => String(x.id)));
+    const ids = new Map((data.value ?? []).filter(x => esActiva(x.fields)).map(x => [String(x.id), aCuenta(x.fields)] as const));
     if (!ids.size) throw new Error('lista vacía');
     activas = { ids, exp: Date.now() + TTL_MS };
   } catch (e: any) {
@@ -69,11 +75,11 @@ export async function cuentaHabilitada(userId: unknown): Promise<boolean> {
   if (falloHasta > Date.now()) return true; // SharePoint no está respondiendo: no se insiste ni se rechaza
 
   try {
-    const r = await leer(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${id}?$expand=fields($select=Aplicacion_U,Status_U)`);
+    const r = await leer(`/sites/${SITE_ID}/lists/${LIST_ID}/items/${id}?$expand=${CAMPOS}`);
     if (r.ok) {
       const item = r.json as { fields?: Record<string, unknown> };
       if (!item.fields) return true; // respuesta sin datos: no es evidencia
-      if (esActiva(item.fields)) { activas?.ids.add(id); rechazadas.delete(id); return true; }
+      if (esActiva(item.fields)) { activas?.ids.set(id, aCuenta(item.fields)); rechazadas.delete(id); return true; }
     } else if (r.status !== 404) {
       return true;
     }
@@ -85,6 +91,14 @@ export async function cuentaHabilitada(userId: unknown): Promise<boolean> {
     console.warn('[cuenta-activa] no se pudo verificar la cuenta:', e?.message ?? e);
     return true;
   }
+}
+
+/** Rol y sectores de la cuenta según la última lista leída (la renueva `cuentaHabilitada`, que corre en cada
+ *  request). null = no está en la lista (SharePoint caído al arrancar): el que llama no recorta. */
+export async function cuentaEnLista(userId: unknown): Promise<CuentaActiva | null> {
+  const id = String(userId ?? '').trim();
+  if (!activas?.ids.has(id)) await cuentaHabilitada(id);
+  return activas?.ids.get(id) ?? null;
 }
 
 /** Tras editar / dar de baja a un usuario en el ABM (solo esta instancia; las demás, en ≤ 5 min). */

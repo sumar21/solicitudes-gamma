@@ -21,6 +21,7 @@
  */
 import { graphFetch }  from './graph.js';
 import { requireAuth } from './jwt.js';
+import { alcanceDe, exigirModulo, enAlcance, OTRO_SECTOR } from './alcance.js';
 import { fijarActor, resolverRol, decidirRol } from './authz.js';
 import { getRoleByName } from './role-cache.js';
 import { getUserAreasById } from './user-cache.js';
@@ -137,13 +138,16 @@ async function handler(req: any, res: any) {
   if (req.method === 'GET' && String(req.query?.history ?? '') === '1') {
     const from = String(req.query?.from ?? '');
     const to   = String(req.query?.to ?? '');
+    const alc = await alcanceDe(req);
+    const sinModulo = exigirModulo(alc, 'Gestion Comandas');
+    if (sinModulo) return res.status(sinModulo.status).json({ error: sinModulo.error });
     try {
       let q = supa.from('comandas').select('*').eq('entorno', ENTORNO);
       if (isDay(from)) q = q.gte('dia', from);
       if (isDay(to))   q = q.lte('dia', to);
       const { data, error } = await q.order('fecha_carga', { ascending: false }).limit(20000);
       if (error) { console.error('[dietas] GET history failed:', error.message); return res.status(200).json({ meals: [] }); }
-      const meals = (data ?? []).map((r: any) => ({
+      const meals = (data ?? []).filter((r: any) => enAlcance(alc, r.area)).map((r: any) => ({
         spItemId:        String(r.id),
         bedLabel:        String(r.cama_label ?? ''),
         area:            String(r.area ?? ''),
@@ -186,7 +190,9 @@ async function handler(req: any, res: any) {
         .order('fecha_carga', { ascending: false })
         .limit(5000);
       if (error) { console.error('[dietas] GET failed:', error.message); return res.status(200).json({ meals: [] }); }
-      return res.status(200).json({ meals: (data ?? []).map(rowToMealHoy) });
+      // De otro sector: sin nombre ni texto libre. La fila viaja porque la comanda sigue al paciente por su código.
+      const alc = await alcanceDe(req);
+      return res.status(200).json({ meals: (data ?? []).map((r: any) => enAlcance(alc, r.area) ? rowToMealHoy(r) : { ...rowToMealHoy(r), patientName: OTRO_SECTOR }) });
     } catch (err: any) {
       console.error('[dietas] GET error:', err);
       return res.status(200).json({ meals: [] });

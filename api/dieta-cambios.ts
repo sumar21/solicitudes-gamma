@@ -16,6 +16,7 @@
  * + cirugia_traslados (paciente, cama, área).
  */
 import { requireAuth } from './jwt.js';
+import { alcanceDe, exigirModulo, enAlcance, areaDeCama, pacienteEnAlcance } from './alcance.js';
 import { getSupabaseAdmin } from './supabase-admin.js';
 
 const ENTORNO = (process.env.ENTORNO ?? 'TESTING').trim();
@@ -53,6 +54,14 @@ async function handler(req: any, res: any) {
   try {
     let q = supa.from('dieta_cambios').select('*').eq('entorno', ENTORNO);
 
+    // Alcance (api/alcance.ts): el panel es de Gestión de Comandas; por paciente, solo los de sus sectores.
+    const alc = await alcanceDe(req);
+    const pac = String(req.query?.paciente ?? '');
+    if (pac) { if (!(await pacienteEnAlcance(alc, pac))) return res.status(200).json({ cambios: [] }); }
+    else {
+      const sinModulo = exigirModulo(alc, 'Gestion Comandas');
+      if (sinModulo) return res.status(sinModulo.status).json({ error: sinModulo.error });
+    }
     // Historial de un paciente (journey).
     if (String(req.query?.paciente ?? '') !== '') {
       q = q.eq('paciente_codigo', String(req.query.paciente));
@@ -105,7 +114,7 @@ async function handler(req: any, res: any) {
     } catch (e: any) {
       console.error('[dieta-cambios] inicio de dieta (cirugía):', e?.message ?? e);
     }
-    return res.status(200).json({ cambios });
+    return res.status(200).json({ cambios: pac ? cambios : cambios.filter(c => enAlcance(alc, c.area, areaDeCama(c.roomCode))) });
   } catch (err: any) {
     console.error('[dieta-cambios] GET error:', err);
     return res.status(200).json({ cambios: [] });
