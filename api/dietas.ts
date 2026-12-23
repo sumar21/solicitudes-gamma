@@ -21,6 +21,7 @@
  */
 import { graphFetch }  from './graph.js';
 import { requireAuth } from './jwt.js';
+import { traerTodo, enviarJson } from './paginar.js';
 import { alcanceDe, exigirModulo, enAlcance, OTRO_SECTOR } from './alcance.js';
 import { fijarActor, resolverRol, decidirRol } from './authz.js';
 import { getRoleByName } from './role-cache.js';
@@ -142,11 +143,14 @@ async function handler(req: any, res: any) {
     const sinModulo = exigirModulo(alc, 'Gestion Comandas');
     if (sinModulo) return res.status(sinModulo.status).json({ error: sinModulo.error });
     try {
-      let q = supa.from('comandas').select('*').eq('entorno', ENTORNO);
-      if (isDay(from)) q = q.gte('dia', from);
-      if (isDay(to))   q = q.lte('dia', to);
-      const { data, error } = await q.order('fecha_carga', { ascending: false }).limit(20000);
-      if (error) { console.error('[dietas] GET history failed:', error.message); return res.status(200).json({ meals: [] }); }
+      const { data, error } = await traerTodo((desde, hasta) => {
+        let q = supa.from('comandas').select('*', { count: 'exact' }).eq('entorno', ENTORNO);
+        if (isDay(from)) q = q.gte('dia', from);
+        if (isDay(to))   q = q.lte('dia', to);
+        return q.order('fecha_carga', { ascending: false }).order('id').range(desde, hasta);
+      });
+      // Error y no lista vacía: "sin comandas" se leería como que nadie comió.
+      if (error) { console.error('[dietas] GET history failed:', error.message); return res.status(502).json({ error: 'No se pudo leer el histórico de comandas.' }); }
       const meals = (data ?? []).filter((r: any) => enAlcance(alc, r.area)).map((r: any) => ({
         spItemId:        String(r.id),
         bedLabel:        String(r.cama_label ?? ''),
@@ -166,10 +170,10 @@ async function handler(req: any, res: any) {
         comensal:        comensalOf(r),
         orden:           ordenOf(r),
       }));
-      return res.status(200).json({ meals });
+      return enviarJson(req, res, { meals });
     } catch (err: any) {
       console.error('[dietas] GET history error:', err);
-      return res.status(200).json({ meals: [] });
+      return res.status(502).json({ error: 'No se pudo leer el histórico de comandas.' });
     }
   }
 

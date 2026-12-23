@@ -20,6 +20,7 @@
  * El push "Habitación Limpia" (ROOM_CLEANED) sigue saliendo por push-utils (que ya lee subs de Supabase).
  */
 import { requireAuth } from './jwt.js';
+import { traerTodo } from './paginar.js';
 import { alcanceDe, exigirModulo, enAlcance } from './alcance.js';
 import { fijarActor, resolverRol, decidirPermiso, exigirPermiso } from './authz.js';
 import { sendPushToSubscribers } from './push-utils.js';
@@ -53,10 +54,12 @@ async function handler(req: any, res: any) {
       const isDate = (s: unknown) => /^\d{4}-\d{2}-\d{2}$/.test(String(s ?? ''));
       const from = isDate(req.query?.from) ? String(req.query.from) : '';
       const to   = isDate(req.query?.to)   ? String(req.query.to)   : '';
-      let q = supa.from('limpiezas').select('*').eq('entorno', ENTORNO).eq('status', 'Inactivo').limit(2000);
-      if (from) q = q.gte('fecha_cierre', `${from}T00:00:00Z`);
-      if (to)   q = q.lte('fecha_cierre', `${to}T23:59:59Z`);
-      const { data, error } = await q;
+      const { data, error } = await traerTodo((desde, hasta) => {
+        let q = supa.from('limpiezas').select('*', { count: 'exact' }).eq('entorno', ENTORNO).eq('status', 'Inactivo');
+        if (from) q = q.gte('fecha_cierre', `${from}T00:00:00Z`);
+        if (to)   q = q.lte('fecha_cierre', `${to}T23:59:59Z`);
+        return q.order('fecha_cierre', { ascending: false }).order('id').range(desde, hasta);
+      });
       if (error) { console.error('[limpiezas] history GET failed:', error.message); return res.status(200).json({ cleanings: [] }); }
       const cleanings = (data ?? []).filter((r: any) => enAlcance(alc, r.area)).map((r: any) => ({
         spItemId: String(r.id),

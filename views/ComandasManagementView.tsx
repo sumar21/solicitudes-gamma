@@ -1185,8 +1185,10 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
           columnas={columnas}
           clave={(r) => r.key}
           tarjeta={tarjeta}
-          // Todas en una página: es una grilla operativa (y el orden de despacho no se corta).
-          porPagina={Number.POSITIVE_INFINITY}
+          // "De hoy", todas en una página: es una grilla operativa (y el orden de despacho no se corta). El histórico
+          // puede traer miles de filas: se pagina (el buscador, el PDF y el Excel usan todas).
+          key={tab}
+          porPagina={tab === 'historico' ? 50 : Number.POSITIVE_INFINITY}
           cargando={cargando}
           error={errorCarga && !hayDatos ? { mensaje: tab === 'historico' ? 'No pudimos traer el histórico de comandas. Revisá tu conexión y probá de nuevo.' : 'No pudimos traer las comandas de hoy. Revisá tu conexión y probá de nuevo.', onReintentar: reintentar } : undefined}
           // Anulada = auditoría (se pidió y se canceló): se muestra atenuada para que no compita
