@@ -657,6 +657,10 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
   const [from, setFrom] = useState(weekAgoStr);
   const [to, setTo]     = useState(todayStr);
   const [history, setHistory] = useState<ComandaRow[]>([]);
+  const [errorHist, setErrorHist] = useState(false); // la última carga del histórico falló
+  // El histórico puede traer miles de filas: se dibujan de a tandas (el buscador, el PDF y el Excel usan todas).
+  const TANDA = 200;
+  const [tope, setTope] = useState(TANDA);
   const [loadingHist, setLoadingHist] = useState(false);
   const [openFrom, setOpenFrom] = useState(false);
   const [openTo, setOpenTo]     = useState(false);
@@ -726,8 +730,9 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
             String(b.at).localeCompare(String(a.at)) ||
             slotOrder(a.slot) - slotOrder(b.slot));
         setHistory(rows);
-      }
-    } catch { /* mantiene lo previo */ }
+        setErrorHist(false);
+      } else setErrorHist(true);
+    } catch { setErrorHist(true); /* mantiene lo previo */ }
     finally { setLoadingHist(false); }
   }, [authFetch, from, to, areaOk]);
 
@@ -787,6 +792,8 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
     return indexed.filter(({ h }) => terms.every(t => h.includes(t))).map(({ r }) => r);
   }, [data, indexed, searchFilter]); // eslint-disable-line react-hooks/exhaustive-deps
   const filtrando = terms.length > 0;
+  useEffect(() => { setTope(TANDA); }, [tab, searchFilter, from, to]);
+  const visibles = tab === 'historico' ? filtered.slice(0, tope) : filtered;
 
   // Construye la tabla exportable (encabezados + filas) a partir de lo FILTRADO en pantalla.
   // La comparten PDF y Excel para que exporten exactamente las mismas columnas y datos.
@@ -1058,9 +1065,14 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
         </div>
       )}
 
+      {tab === 'historico' && errorHist && !loadingHist && (
+        <p className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          No pudimos traer el histórico. Probá de nuevo con el botón de actualizar.
+        </p>
+      )}
       {((loadingHist && tab === 'historico') || (loadingToday && tab === 'activas' && todayRows.length === 0)) ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400 text-sm">Cargando…</div>
-      ) : filtered.length === 0 ? (
+      ) : filtered.length === 0 && tab === 'historico' && errorHist ? null /* ya está el aviso de arriba */ : filtered.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400">
           <Utensils className="w-10 h-10 mx-auto mb-3 text-slate-300" />
           <p className="font-bold text-sm text-slate-500">{vacio.titulo}</p>
@@ -1070,7 +1082,7 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
         <>
           {/* Mobile — tarjetas */}
           <div className="grid grid-cols-1 gap-3 md:hidden">
-            {filtered.map(r => {
+            {visibles.map(r => {
               const tp = comandaTipoPill(r.tipo);
               const cp = comidaPill(r.slot, r.comida);
               return (
@@ -1124,7 +1136,7 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filtered.map(r => {
+                {visibles.map(r => {
                   const tp = comandaTipoPill(r.tipo);
                   const cp = comidaPill(r.slot, r.comida);
                   const esAcomp = r.comensal !== 'Paciente';
@@ -1191,6 +1203,12 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
               </tbody>
             </table>
           </Card>
+          {visibles.length < filtered.length && (
+            <div className="flex flex-col items-center gap-2 py-2">
+              <p className="text-xs text-slate-500">Mostrando {visibles.length} de {filtered.length} comandas</p>
+              <Button variant="outline" size="sm" onClick={() => setTope(t => t + TANDA)}>Ver más</Button>
+            </div>
+          )}
         </>
       )}
       </>)}

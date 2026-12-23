@@ -18,6 +18,7 @@
  * ⚠️ Push: NO se emite en esta fase (va en F6). Sin llamadas a push-utils todavía.
  */
 import { requireAuth } from './jwt.js';
+import { traerTodo } from './paginar.js';
 import { alcanceDe, OTRO_SECTOR, enAlcance, areaDeCama, pacienteEnAlcance } from './alcance.js';
 import { fijarActor } from './authz.js';
 import { fetchEventDetails, getToken } from './gamma-client.js';
@@ -201,13 +202,14 @@ async function handler(req: any, res: any) {
       const isDate = (s: unknown) => /^\d{4}-\d{2}-\d{2}$/.test(String(s ?? ''));
       const from = isDate(req.query?.from) ? String(req.query.from) : '';
       const to   = isDate(req.query?.to)   ? String(req.query.to)   : '';
-      let q = supa.from('cirugia_traslados').select('*')
-        .eq('entorno', ENTORNO).in('estado', ['TOLERANCIA_EVALUADA', 'CANCELADO'])
-        .or(`tipo.is.null,tipo.neq.${TIPO_PREVIA}`) // las previas no son operatorias de MediFlow (métricas)
-        .limit(2000);
-      if (from) q = q.gte('fecha_cierre', `${from}T00:00:00Z`);
-      if (to)   q = q.lte('fecha_cierre', `${to}T23:59:59Z`);
-      const { data, error } = await q;
+      const { data, error } = await traerTodo((ini, fin) => {
+        let q = supa.from('cirugia_traslados').select('*', { count: 'exact' })
+          .eq('entorno', ENTORNO).in('estado', ['TOLERANCIA_EVALUADA', 'CANCELADO'])
+          .or(`tipo.is.null,tipo.neq.${TIPO_PREVIA}`); // las previas no son operatorias de MediFlow (métricas)
+        if (from) q = q.gte('fecha_cierre', `${from}T00:00:00Z`);
+        if (to)   q = q.lte('fecha_cierre', `${to}T23:59:59Z`);
+        return q.order('fecha_cierre', { ascending: false }).order('id').range(ini, fin);
+      });
       if (error) { console.error('[cirugia] history GET failed:', error.message); return res.status(200).json({ cirugias: [] }); }
       const alc = await alcanceDe(req);
       return res.status(200).json({ cirugias: (data ?? []).filter((r: any) => cirugiaEnAlcance(alc, r)).map(rowToCirugia) });
@@ -283,9 +285,11 @@ async function handler(req: any, res: any) {
       let completadas: { pacienteCodigo: string; eventKey?: string }[] = [];
       try {
         const desde = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString();
-        const { data: comp } = await supa.from('cirugia_traslados').select('paciente_codigo, event_key')
+        const { data: comp, error: compErr } = await traerTodo((ini, fin) => supa.from('cirugia_traslados')
+          .select('id, paciente_codigo, event_key', { count: 'exact' })
           .eq('entorno', ENTORNO).eq('estado', 'TOLERANCIA_EVALUADA')
-          .or(`fecha_cierre.gte.${desde},fecha_cierre.is.null`).limit(5000);
+          .or(`fecha_cierre.gte.${desde},fecha_cierre.is.null`).order('id').range(ini, fin));
+        if (compErr) throw new Error(compErr.message);
         completadas = ((comp ?? []) as any[])
           .filter(c => c.paciente_codigo != null && String(c.paciente_codigo).trim())
           .map(c => ({ pacienteCodigo: String(c.paciente_codigo).trim(), eventKey: c.event_key != null ? String(c.event_key) : undefined }));
