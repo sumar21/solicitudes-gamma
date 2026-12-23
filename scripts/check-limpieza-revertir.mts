@@ -21,7 +21,7 @@ export function getSupabaseAdmin() {
   return { from() {
     const st = { op: 'select', payload: null, f: [] };
     const api = {
-      select() { return api; }, eq(k, v) { st.f.push([k, v]); return api; }, gte() { return api; }, lte() { return api; }, limit() { return api; },
+      select() { return api; }, eq(k, v) { st.f.push([k, v]); return api; }, gte() { return api; }, lte() { return api; }, limit() { return api; }, order() { return api; }, range() { return api; },
       update(p) { st.op = 'update'; st.payload = p; return api; },
       insert(p) { st.op = 'insert'; st.payload = p; return api; },
       single() { return api.then(r => ({ data: r.data?.[0] ?? null, error: r.error })); },
