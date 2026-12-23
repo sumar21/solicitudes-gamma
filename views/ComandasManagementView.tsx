@@ -396,15 +396,18 @@ const CambiosDietaPanel: React.FC = () => {
   const [search, setSearch] = useState('');
   const [tipo, setTipo] = useState<FiltroTipo>('todos');
 
+  const seqRef = React.useRef(0); // última búsqueda gana (ver fetchHistory)
   const fetchCambios = useCallback(async () => {
+    const seq = ++seqRef.current;
     setLoading(true);
     try {
       const token = localStorage.getItem('mediflow_token');
       const r = await fetch(`/api/dieta-cambios?from=${from}&to=${to}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
-      if (r.ok) { const d = await r.json(); setRows((d.cambios ?? []) as DietaCambio[]); setError(false); }
+      if (seq !== seqRef.current) return;
+      if (r.ok) { const d = await r.json(); if (seq !== seqRef.current) return; setRows((d.cambios ?? []) as DietaCambio[]); setError(false); }
       else setError(true);
-    } catch { setError(true); /* mantiene lo previo */ }
-    finally { setLoading(false); }
+    } catch { if (seq === seqRef.current) setError(true); /* mantiene lo previo */ }
+    finally { if (seq === seqRef.current) setLoading(false); }
   }, [from, to]);
 
   useEffect(() => { fetchCambios(); }, [fetchCambios]);
@@ -566,15 +569,18 @@ const CambiosAyunoPanel: React.FC = () => {
   const [error, setError] = useState(false);
   const [search, setSearch] = useState('');
 
+  const seqRef = React.useRef(0); // última búsqueda gana (ver fetchHistory)
   const fetchCambios = useCallback(async () => {
+    const seq = ++seqRef.current;
     setLoading(true);
     try {
       const token = localStorage.getItem('mediflow_token');
       const r = await fetch(`/api/ayuno-cambios?from=${from}&to=${to}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
-      if (r.ok) { const d = await r.json(); setRows((d.cambios ?? []) as AyunoCambio[]); setError(false); }
+      if (seq !== seqRef.current) return;
+      if (r.ok) { const d = await r.json(); if (seq !== seqRef.current) return; setRows((d.cambios ?? []) as AyunoCambio[]); setError(false); }
       else setError(true);
-    } catch { setError(true); /* mantiene lo previo */ }
-    finally { setLoading(false); }
+    } catch { if (seq === seqRef.current) setError(true); /* mantiene lo previo */ }
+    finally { if (seq === seqRef.current) setLoading(false); }
   }, [from, to]);
 
   useEffect(() => { fetchCambios(); }, [fetchCambios]);
@@ -746,12 +752,16 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
     return fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
   }, []);
 
+  // Última búsqueda gana: un rango largo tarda más que uno corto, y su respuesta podía llegar después y pisarlo.
+  const histSeqRef = React.useRef(0);
   const fetchHistory = useCallback(async () => {
+    const seq = ++histSeqRef.current;
     setLoadingHist(true);
     try {
       const r = await authFetch(`/api/dietas?history=1&from=${from}&to=${to}`);
       if (r.ok) {
         const data = await r.json();
+        if (seq !== histSeqRef.current) return;
         const rows: ComandaRow[] = (data.meals ?? [])
           .filter((m: any) => areaOk(String(m.area ?? '')))
           .map(mapComandaRow)
@@ -763,9 +773,9 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
             slotOrder(a.slot) - slotOrder(b.slot));
         setHistory(rows);
         setErrorHist(false);
-      } else setErrorHist(true);
-    } catch { setErrorHist(true); /* mantiene lo previo */ }
-    finally { setLoadingHist(false); }
+      } else if (seq === histSeqRef.current) setErrorHist(true);
+    } catch { if (seq === histSeqRef.current) setErrorHist(true); /* mantiene lo previo */ }
+    finally { if (seq === histSeqRef.current) setLoadingHist(false); }
   }, [authFetch, from, to, areaOk]);
 
   useEffect(() => { if (tab === 'historico') fetchHistory(); }, [tab, fetchHistory]);
