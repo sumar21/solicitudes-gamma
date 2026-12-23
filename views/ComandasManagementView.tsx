@@ -1072,7 +1072,7 @@ export const ComandasManagementView: React.FC<Props> = ({ beds, currentUser, onR
       )}
       {((loadingHist && tab === 'historico') || (loadingToday && tab === 'activas' && todayRows.length === 0)) ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400 text-sm">Cargando…</div>
-      ) : filtered.length === 0 ? (
+      ) : filtered.length === 0 && tab === 'historico' && errorHist ? null /* ya está el aviso de arriba */ : filtered.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400">
           <Utensils className="w-10 h-10 mx-auto mb-3 text-slate-300" />
           <p className="font-bold text-sm text-slate-500">{vacio.titulo}</p>
